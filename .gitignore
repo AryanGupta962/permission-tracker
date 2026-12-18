@@ -1,0 +1,12 @@
+.tools/
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+*.iml
+
+node_modules/
+.next/
+.env*
+!.env.example

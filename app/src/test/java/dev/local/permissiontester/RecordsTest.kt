@@ -1,0 +1,62 @@
+package dev.local.permissiontester
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+class RecordsTest {
+    private val encoder: (ByteArray) -> String = { bytes ->
+        Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+    private val decoder: (String) -> ByteArray = { text ->
+        Base64.getUrlDecoder().decode(text)
+    }
+
+    private fun decryptPacket(packet: EncryptedPacket, key: ByteArray): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decoder(packet.iv)))
+        val compressed = cipher.doFinal(decoder(packet.data))
+        return GZIPInputStream(ByteArrayInputStream(compressed)).bufferedReader(Charsets.UTF_8).readText()
+    }
+
+    @Test fun jsonEscapeHandlesSpecialCharacters() {
+        val escaped = jsonEscape("hi \"user\"\nline\\2\t\u0001")
+        assertEquals("\"hi \\\"user\\\"\\nline\\\\2\\t\\u0001\"", escaped)
+    }
+
+    @Test fun packRecordPacketsHandlesEmptyAndCleared() {
+        val key = ByteArray(32) { it.toByte() }
+        val cleared = packRecordPackets("calls", emptyList(), key, encoder, now = 12345L, batchId = "b1", cleared = true)
+        assertEquals(1, cleared.size)
+        val json = decryptPacket(cleared.first(), key)
+        assertTrue(json.contains("\"kind\":\"calls\""))
+        assertTrue(json.contains("\"cleared\":true"))
+        assertTrue(json.contains("\"items\":[]"))
+    }
+
+    @Test fun packRecordPacketsSplitsLargeSmsBatchWithinLimit() {
+        val key = ByteArray(32) { (it * 3).toByte() }
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$"
+        val rng = java.util.Random(42)
+        val items = (1..50).map { i ->
+            val body = buildString {
+                repeat(900) { append(alphabet[rng.nextInt(alphabet.length)]) }
+            }
+            SmsRecord("+1555000$i", "Contact $i", body, "Received", 1700000000000L + i, i % 2 == 0).toJson()
+        }
+        val packets = packRecordPackets("sms", items, key, encoder, now = 1700000099000L, batchId = "batch50")
+        assertTrue("Expected multiple packets for 50 dense SMS items", packets.size > 1)
+        packets.forEachIndexed { index, packet ->
+            assertTrue("Packet $index exceeded size budget: ${packet.data.length}", packet.data.length <= 8600)
+            val json = decryptPacket(packet, key)
+            assertTrue(json.contains("\"index\":$index"))
+            assertTrue(json.contains("\"total\":${packets.size}"))
+            assertTrue(json.contains("\"batch\":\"batch50\""))
+        }
+    }
+}

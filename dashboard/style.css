@@ -1,0 +1,67 @@
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6f6;color:#16373a;font:16px/1.5 system-ui,sans-serif}
+header{background:white;border-bottom:1px solid #dae4e5}
+nav,main{width:min(1080px,92%);margin:auto}
+nav,.title,.bar{display:flex;justify-content:space-between;align-items:center;gap:16px}
+nav{height:76px;font-size:19px;letter-spacing:-.5px}
+.mark{display:inline-grid;place-items:center;background:#00695b;color:white;width:32px;height:34px;border-radius:10px 10px 16px 16px;margin-right:6px}
+small{font-size:11px;letter-spacing:1.7px;font-weight:700;color:#587174}
+.title{margin:54px 0 32px;flex-wrap:wrap}
+h1,h2,p{margin:0}
+h1{font-size:clamp(30px,4vw,44px);letter-spacing:-1.7px}
+h2{font-size:22px;letter-spacing:-.6px;margin:10px 0;white-space:pre-line}
+p,footer{color:#587174;font-size:15px}
+button,input{font:inherit;padding:13px 18px;border-radius:11px;border:0}
+button{cursor:pointer;font-weight:600;background:#00695b;color:white}
+button:hover{filter:brightness(1.12)}
+button:disabled{background:#dbe5e5;color:#536b70;cursor:default}
+section{display:grid;grid-template-columns:340px 1fr;gap:24px;align-items:start}
+aside,article{border-radius:22px;box-shadow:0 6px 20px #153b4207}
+aside{background:#123d40;color:white;padding:28px}
+aside p,aside small{color:#bfdbda}
+aside p{margin-top:16px;font-size:14px}
+aside button,input{width:100%;margin-top:18px}
+aside button{color:#103c38;background:#8de8cd}
+label{display:block;margin-top:23px;font-size:14px}
+input{margin-top:7px;background:white}
+.end{background:transparent;color:white;border:1px solid #76a4a2}
+article{background:white;border:1px solid #dae4e5;overflow:hidden}
+.bar,.summary{padding:18px 26px;border-bottom:1px solid #e7efef}
+.bar:last-child{border:0}
+.live,.idle{padding:5px 12px;border-radius:16px;font-size:13px;font-weight:600;white-space:nowrap}
+.live{background:#d4f6e9;color:#006555}
+.idle{background:#edf1f4;color:#526670}
+.empty{text-align:center;padding:68px 20px}
+.phone{width:46px;height:76px;display:grid;place-items:center;border:3px solid #397a75;border-radius:12px;margin:0 auto 25px;color:#008473;font-size:24px;box-shadow:0 0 0 16px #eef8f6}
+footer{text-align:center;margin:34px 0;font-size:13px}
+[role=alert]{color:#ffdfaa}
+@media(max-width:760px){section{grid-template-columns:1fr}nav small{display:none}.title{margin:25px 0}.bar{padding:15px}}
+section{margin-bottom:24px}
+h3{margin:0 0 8px}
+.summary button{margin:10px 8px 0 0}
+.light{background:#d8eee9;color:#125549}
+.danger,.end{background:#9e3636;color:white}
+.notice{padding:14px 18px;background:#fff1db;color:#714307;border-radius:12px;margin-bottom:16px}
+.uid,blockquote{overflow-wrap:anywhere}
+blockquote{white-space:pre-wrap;padding:16px;margin:14px 0;border-left:4px solid #418378;background:#f4f8fa}
+select,textarea{display:block;width:100%;padding:12px;margin:12px 0;border:1px solid #9ab1b4;border-radius:10px;color:inherit;background:#fff;font:inherit}
+textarea{resize:vertical;min-height:105px}
+.video{position:relative;display:inline-block;width:min(290px,100%);margin:8px 10px 0 0}
+video{border-radius:14px;width:100%;background:#172c30;max-height:290px}
+.video small{position:absolute;top:10px;left:10px;color:white;background:#102a2fcc;padding:4px;border-radius:4px}
+article,aside{min-width:0}
+.tabs{display:flex;gap:8px;padding:12px 26px;border-bottom:1px solid #e7efef;background:#f8fbfb;flex-wrap:wrap}
+.tab{background:transparent;color:#3d5c60;padding:8px 14px;border-radius:10px;font-size:14px}
+.tab:hover{background:#e4f0ef;filter:none}
+.tab.active{background:#00695b;color:white}
+.filter{width:100%;margin-top:12px;border:1px solid #c5d6d8;padding:10px 14px}
+.record{padding:14px 26px;border-bottom:1px solid #e7efef}
+.record:last-child{border:0}
+.bar-inline{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.badges{display:flex;gap:6px;align-items:center}
+.badge{padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#e6f2f0;color:#125549}
+.badge.warn{background:#fbeae9;color:#94294e}
+.badge.unread{background:#fff1db;color:#714307}
+.meta{display:block;margin-top:4px;letter-spacing:.4px}
+.sms-body{margin-top:6px;color:#16373a;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:500px){nav button{font-size:13px;padding:10px}aside{padding:20px}.title{gap:10px}.tabs,.record{padding-left:15px;padding-right:15px}}
