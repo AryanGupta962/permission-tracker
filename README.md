@@ -1,6 +1,6 @@
-# Permission Tester
+# permission-tracker
 
-A Kotlin and Jetpack Compose Material 3 diagnostic for Android 6.0 (API 23) or newer. It checks the permissions of this installation. A different app, installer or user profile may get different results.
+Permission Tester is a Kotlin and Jetpack Compose Material 3 diagnostic for Android 6.0 (API 23) or newer. It checks the permissions of this installation. A different app, installer or user profile may get different results.
 
 ## Review on this phone (Android app 1.5)
 
