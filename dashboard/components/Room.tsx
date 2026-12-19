@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords} from '../lib/session'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
+import VirtualList from './VirtualList'
 
 type Snapshot={device:string;time:number;checks:Record<string,string>;received:number}
 type CallRecord={number:string;name:string;type:string;date:number;duration:number}
@@ -785,14 +786,22 @@ export default function RoomView({room,close}:Props){
               placeholder="Filter by name, number, or type…" aria-label="Filter call logs"/>
           </div>
           {!filteredCalls.length?<div className="summary"><p>{calls.items.length?'No matching call logs.':'No call log entries found on this device.'}</p></div>
-            :filteredCalls.map((c,i)=><div className="record" key={i}>
-              <div className="bar-inline">
-                <strong>{c.name?`${c.name} (${c.number})`:c.number}</strong>
-                <span className={['Missed','Rejected','Blocked'].includes(c.type)?'badge warn':'badge'}>{c.type}</span>
-              </div>
-              <p>{formatTime(c.date)} · {formatDuration(c.duration)}</p>
-            </div>)}
-          {hasMore.calls&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            :<VirtualList
+              items={filteredCalls}
+              estimateSize={76}
+              height={480}
+              resetKey={query}
+              ariaLabel="Call logs list"
+              getKey={(c,i)=>`${c.date}|${c.number}|${c.duration}|${c.type}|${i}`}
+              renderItem={c=><div className="record">
+                <div className="bar-inline">
+                  <strong>{c.name?`${c.name} (${c.number})`:c.number}</strong>
+                  <span className={['Missed','Rejected','Blocked'].includes(c.type)?'badge warn':'badge'}>{c.type}</span>
+                </div>
+                <p>{formatTime(c.date)} · {formatDuration(c.duration)}</p>
+              </div>}
+            />}
+          {hasMore.calls&&<div className="summary vlist-footer">
             <button disabled={loadingMore.calls||!online} onClick={()=>requestMore('calls')}>
               {loadingMore.calls?'Loading calls…':'Load 20 more calls'}
             </button>
@@ -810,18 +819,26 @@ export default function RoomView({room,close}:Props){
               placeholder="Filter by sender or message text…" aria-label="Filter SMS messages"/>
           </div>
           {!filteredSms.length?<div className="summary"><p>{sms.items.length?'No matching SMS messages.':'No SMS messages found on this device.'}</p></div>
-            :filteredSms.map((m,i)=><div className="record" key={i}>
-              <div className="bar-inline">
-                <strong>{m.name?`${m.name} (${m.address})`:m.address}</strong>
-                <span className="badges">
-                  {!m.read&&<span className="badge unread">Unread</span>}
-                  <span className="badge">{m.type}</span>
-                </span>
-              </div>
-              <small className="meta">{formatTime(m.date)}</small>
-              <p className="sms-body">{m.body||'(empty message)'}</p>
-            </div>)}
-          {hasMore.sms&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            :<VirtualList
+              items={filteredSms}
+              estimateSize={110}
+              height={480}
+              resetKey={query}
+              ariaLabel="SMS messages list"
+              getKey={(m,i)=>`${m.date}|${m.address}|${m.type}|${i}`}
+              renderItem={m=><div className="record">
+                <div className="bar-inline">
+                  <strong>{m.name?`${m.name} (${m.address})`:m.address}</strong>
+                  <span className="badges">
+                    {!m.read&&<span className="badge unread">Unread</span>}
+                    <span className="badge">{m.type}</span>
+                  </span>
+                </div>
+                <small className="meta">{formatTime(m.date)}</small>
+                <p className="sms-body">{m.body||'(empty message)'}</p>
+              </div>}
+            />}
+          {hasMore.sms&&<div className="summary vlist-footer">
             <button disabled={loadingMore.sms||!online} onClick={()=>requestMore('sms')}>
               {loadingMore.sms?'Loading messages…':'Load 10 more messages'}
             </button>
@@ -839,12 +856,20 @@ export default function RoomView({room,close}:Props){
               placeholder="Filter by name, phone number, or email…" aria-label="Filter contacts"/>
           </div>
           {!filteredContacts.length?<div className="summary"><p>{contacts.items.length?'No matching contacts.':'No contacts found on this device.'}</p></div>
-            :filteredContacts.map((c,i)=><div className="record" key={i}>
-              <strong>{c.name}</strong>
-              {c.numbers.length>0&&<p>{c.numbers.join(' · ')}</p>}
-              {c.emails.length>0&&<small className="meta">{c.emails.join(' · ')}</small>}
-            </div>)}
-          {hasMore.contacts&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            :<VirtualList
+              items={filteredContacts}
+              estimateSize={84}
+              height={480}
+              resetKey={query}
+              ariaLabel="Contacts list"
+              getKey={(c,i)=>`${c.name}|${c.numbers.join(',')}|${i}`}
+              renderItem={c=><div className="record">
+                <strong>{c.name}</strong>
+                {c.numbers.length>0&&<p>{c.numbers.join(' · ')}</p>}
+                {c.emails.length>0&&<small className="meta">{c.emails.join(' · ')}</small>}
+              </div>}
+            />}
+          {hasMore.contacts&&<div className="summary vlist-footer">
             <button disabled={loadingMore.contacts||!online} onClick={()=>requestMore('contacts')}>
               {loadingMore.contacts?'Loading contacts…':'Load 5 more contacts'}
             </button>
@@ -877,15 +902,23 @@ export default function RoomView({room,close}:Props){
               placeholder="Filter by app, title, or text…" aria-label="Filter notifications"/>
           </div>
           {!filteredNotifs.length?<div className="summary"><p>{notifications.items.length?'No matching notifications.':'No active notifications right now.'}</p></div>
-            :filteredNotifs.map((n,i)=><div className="record" key={i}>
-              <div className="bar-inline">
-                <strong>{n.app}</strong>
-                <span className="badge">{formatTime(n.time)}</span>
-              </div>
-              {n.title&&<p><strong>{n.title}</strong></p>}
-              {n.text&&<p className="sms-body">{n.text}</p>}
-              <small className="meta">{n.packageName}</small>
-            </div>)}
+            :<VirtualList
+              items={filteredNotifs}
+              estimateSize={108}
+              height={480}
+              resetKey={query}
+              ariaLabel="Notifications list"
+              getKey={(n,i)=>`${n.time}|${n.packageName}|${n.title}|${i}`}
+              renderItem={n=><div className="record">
+                <div className="bar-inline">
+                  <strong>{n.app}</strong>
+                  <span className="badge">{formatTime(n.time)}</span>
+                </div>
+                {n.title&&<p><strong>{n.title}</strong></p>}
+                {n.text&&<p className="sms-body">{n.text}</p>}
+                <small className="meta">{n.packageName}</small>
+              </div>}
+            />}
         </>)}
         {tab==='files'&&(!files?<div className="summary">
           <h3>No files or media shared</h3>

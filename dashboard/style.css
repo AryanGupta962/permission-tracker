@@ -70,6 +70,11 @@ article,aside{min-width:0}
 .filter{width:100%;margin-top:12px;border:1px solid #c5d6d8;padding:10px 14px}
 .record{padding:14px 26px;border-bottom:1px solid #e7efef}
 .record:last-child{border:0}
+.vlist{overflow-y:auto;max-height:65vh;overscroll-behavior:contain;position:relative;border-top:1px solid #e7efef}
+.vlist-inner{position:relative;width:100%}
+.vlist-window{position:absolute;top:0;left:0;right:0;will-change:transform}
+.vlist-item .record{border-bottom:1px solid #e7efef}
+.vlist-footer{text-align:center;border-top:1px solid #e7efef}
 .bar-inline{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .badges{display:flex;gap:6px;align-items:center}
 .badge{padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#e6f2f0;color:#125549}
