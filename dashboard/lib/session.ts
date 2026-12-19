@@ -77,6 +77,13 @@ export async function receiveSignal(room:Room,event:Signal,packet:Packet){
   const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv),additionalData:aad(room,event)},room.aes,decode(packet.data))
   return new TextDecoder().decode(await transform(new Uint8Array(raw),false))
 }
+export async function sendCapture(room:Room,facing:'front'|'back'){
+  const iv=crypto.getRandomValues(new Uint8Array(12))
+  const payload=new TextEncoder().encode(JSON.stringify({cmd:'capture',facing,t:Date.now()}))
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
+  await api('report',room.token,{event:'capture',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
+}
+
 export async function localDescription(pc:RTCPeerConnection,description:RTCSessionDescriptionInit){
   await pc.setLocalDescription(description)
   if(pc.iceGatheringState!=='complete') await new Promise<void>(resolve=>{

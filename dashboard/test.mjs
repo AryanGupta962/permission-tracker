@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {issue,verify} from './lib/auth.mjs'
-import {decrypt,decryptRecords,decryptAudio,decodeImaAdpcm,encode,privateItem} from './lib/packet.mjs'
+import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decodeImaAdpcm,encode,privateItem} from './lib/packet.mjs'
 test('session expires and cannot be forged',()=>{
   const {id,token,expiry}=issue('secret','user1')
   process.env.VIEWER_UIDS='user1'
@@ -146,4 +146,17 @@ test('decryptAudio and snapshot mic approval work',async()=>{
   assert.equal(audio.sampleRate,8000)
   assert.equal(audio.samples.length,5)
   assert.equal(decodeImaAdpcm(new Uint8Array(2)).length,0)
+})
+test('decryptPhotoChunk validates camera photo chunks',async()=>{
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+  const iv=crypto.getRandomValues(new Uint8Array(12))
+  const raw=new Uint8Array([1,2,3,4])
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify({
+    id:'p1',facing:'front',t:1700000000900,index:0,total:2,data:encode(raw)
+  })))
+  const chunk=await decryptPhotoChunk(key,{iv:encode(iv),data:encode(new Uint8Array(data))})
+  assert.equal(chunk.id,'p1')
+  assert.equal(chunk.facing,'front')
+  assert.equal(chunk.total,2)
+  assert.deepEqual([...chunk.bytes],[1,2,3,4])
 })

@@ -95,4 +95,21 @@ class RecordsTest {
         assertTrue(json.contains("\"n\":8000"))
         assertTrue(json.contains("\"t\":1700000000500"))
     }
+
+    @Test fun packPhotoPacketsSplitsJpegWithinRelayBudget() {
+        val key = ByteArray(32) { (it + 11).toByte() }
+        val fakeJpeg = ByteArray(10_500) { (it % 251).toByte() }
+        val packets = packPhotoPackets(fakeJpeg, "front", key, encoder, time = 1700000000900L, photoId = "p1")
+        assertEquals(3, packets.size)
+        packets.forEachIndexed { index, packet ->
+            assertTrue("Photo chunk $index exceeded 9200 char limit", packet.data.length <= 9200)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decoder(packet.iv)))
+            val json = cipher.doFinal(decoder(packet.data)).toString(Charsets.UTF_8)
+            assertTrue(json.contains("\"id\":\"p1\""))
+            assertTrue(json.contains("\"facing\":\"front\""))
+            assertTrue(json.contains("\"index\":$index"))
+            assertTrue(json.contains("\"total\":3"))
+        }
+    }
 }

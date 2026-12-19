@@ -73,6 +73,28 @@ private fun viewerFor(pair: Pairing): String {
     } finally { conn.disconnect() }
 }
 
+internal fun relayConfigFor(pair: Pairing): RelayConfig {
+    val conn = URL("https://${pair.host}/api/session").openConnection() as HttpsURLConnection
+    return try {
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 5000
+        conn.readTimeout = 5000
+        conn.useCaches = false
+        conn.doOutput = true
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Authorization", "Bearer ${pair.token}")
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use { it.write(JSONObject().put("join", true).toString().toByteArray()) }
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        val obj = JSONObject(body)
+        RelayConfig(
+            id = obj.getString("id"),
+            key = obj.getString("key"),
+            cluster = obj.getString("cluster")
+        )
+    } finally { conn.disconnect() }
+}
+
 private fun postPacket(pair: Pairing, iv: String, data: String, event: String? = null): Int {
     val packet = JSONObject().put("iv", iv).put("data", data)
     if (event != null) packet.put("event", event)
@@ -116,6 +138,19 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
 
 internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "audio")
+
+internal suspend fun sendPhotoPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
+    var lastCode = 204
+    for ((index, packet) in packets.withIndex()) {
+        lastCode = withContext(Dispatchers.IO) {
+            if (!stillApproved()) return@withContext 0
+            postPacket(pair, packet.iv, packet.data, "photo")
+        }
+        if (lastCode != 204) return lastCode
+        if (index < packets.lastIndex) delay(40)
+    }
+    return lastCode
+}
 
 internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
     var lastCode = 204
@@ -193,7 +228,7 @@ fun LivePanel(
     var choices by remember(input, sharing) {
         mutableStateOf(if (sharing != null) PairingStore.load(context)?.prefs ?: SharePrefs() else SharePrefs())
     }
-    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles, shareMic, sharePhotos) = choices
+    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles, shareMic, sharePhotos, shareCamera) = choices
 
     val syncUiState by PairingStore.uiState.collectAsState()
     val syncCounts = syncUiState.counts
@@ -225,7 +260,7 @@ fun LivePanel(
         }
     }
 
-    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles || shareMic || sharePhotos
+    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles || shareMic || sharePhotos || shareCamera
 
     Surface(shape = MaterialTheme.shapes.large) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -307,6 +342,13 @@ fun LivePanel(
                             checked = shareMic, enabled = micGranted || shareMic,
                             onCheckedChange = { setChoices(choices.copy(mic = it)) }
                         )
+                        ApprovalToggleRow(
+                            title = "Camera (remote photo)",
+                            subtitle = if (cameraGranted) "Granted • allows dashboard to capture front/rear photo"
+                                else "Grant Camera permission below",
+                            checked = shareCamera, enabled = cameraGranted || shareCamera,
+                            onCheckedChange = { setChoices(choices.copy(camera = it)) }
+                        )
                         if (cameraGranted) {
                             Text(
                                 "Camera (${if (cameraGranted) "Granted" else "Denied"}) streams live via the browser WebRTC session below.",
@@ -324,7 +366,8 @@ fun LivePanel(
                                 notifications = shareNotifs && notifGranted,
                                 files = shareFiles && filesGranted,
                                 mic = shareMic && micGranted,
-                                photos = sharePhotos && photosGranted
+                                photos = sharePhotos && photosGranted,
+                                camera = shareCamera && cameraGranted
                             )
                             PairingStore.save(
                                 context,
@@ -420,6 +463,13 @@ fun LivePanel(
                         else if (shareMic) "Streaming encrypted audio when online" else "Off",
                     checked = shareMic, enabled = micGranted || shareMic,
                     onCheckedChange = { setChoices(choices.copy(mic = it)) }
+                )
+                ApprovalToggleRow(
+                    title = "Camera (remote photo)",
+                    subtitle = if (!cameraGranted) "Permission not granted"
+                        else if (shareCamera) "Ready for dashboard front/rear photo capture" else "Off",
+                    checked = shareCamera, enabled = cameraGranted || shareCamera,
+                    onCheckedChange = { setChoices(choices.copy(camera = it)) }
                 )
                 if (anySelected) {
                     OutlinedButton({ SyncService.syncNow(context) }) { Text("Sync selected data now") }

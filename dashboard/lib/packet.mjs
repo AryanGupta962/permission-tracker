@@ -22,7 +22,7 @@ async function gunzip(bytes){
 }
 
 const RECORD_KINDS=['calls','sms','contacts','location','notifications','files','photos']
-const APPROVED_KINDS=[...RECORD_KINDS,'mic']
+const APPROVED_KINDS=[...RECORD_KINDS,'mic','camera']
 
 const IMA_INDEX_TABLE=[-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8]
 const IMA_STEP_TABLE=[
@@ -73,6 +73,17 @@ export async function decryptAudio(key,packet){
   const bytes=decode(data)
   if(bytes.length<4)throw new Error('Invalid audio payload')
   return {time:t,sampleRate:sr,samples:decodeImaAdpcm(bytes,n)}
+}
+
+export async function decryptPhotoChunk(key,packet){
+  const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},key,decode(packet.data))
+  const payload=JSON.parse(new TextDecoder().decode(raw))
+  const {id,facing,t,index,total,data}=payload||{}
+  if(typeof id!=='string'||!id||id.length>64||!['front','back'].includes(facing)||
+    !Number.isSafeInteger(t)||!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||
+    total<1||total>80||index<0||index>=total||typeof data!=='string'||!data)
+    throw new Error('Invalid photo chunk')
+  return {id,facing,time:t,index,total,bytes:decode(data)}
 }
 
 export async function decryptRecords(key,packet){

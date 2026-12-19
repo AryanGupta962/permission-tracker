@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
-import {Room, Packet, localDescription,sendSignal,receiveSignal} from '../lib/session'
-import {decrypt,decryptRecords,decryptAudio,decode,privateItem} from '../lib/packet.mjs'
+import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture} from '../lib/session'
+import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
 
 type Snapshot={device:string;time:number;checks:Record<string,string>;received:number}
 type CallRecord={number:string;name:string;type:string;date:number;duration:number}
@@ -11,7 +11,8 @@ type NotificationRecord={app:string;packageName:string;title:string;text:string;
 type FileRecord={kind:string;name:string;mimeType:string;size:number;previewType:string;preview:string}
 type RecordKind='calls'|'sms'|'contacts'|'location'|'notifications'|'files'|'photos'
 type RecordFeed<T>={items:T[];time:number}
-type Tab='permissions'|RecordKind|'mic'
+type Tab='permissions'|RecordKind|'mic'|'camera'
+type CapturedPhoto={id:string;facing:'front'|'back';time:number;url:string}
 type Item={text:string;kind:string;until:number}
 type Kind='audio'|'video'
 type Props={room:Room;close:()=>void}
@@ -105,6 +106,9 @@ export default function RoomView({room,close}:Props){
   const [micListening,setMicListening]=useState(false)
   const [micLastAt,setMicLastAt]=useState(0)
   const [micLevel,setMicLevel]=useState(0)
+  const [cameraApproved,setCameraApproved]=useState(false)
+  const [capturing,setCapturing]=useState<''|'front'|'back'>('')
+  const [capturedPhotos,setCapturedPhotos]=useState<CapturedPhoto[]>([])
   const [tab,setTab]=useState<Tab>('permissions')
   const [query,setQuery]=useState('')
   const [item,setItem]=useState<Item|null>(null)
@@ -127,6 +131,7 @@ export default function RoomView({room,close}:Props){
     calls:0,sms:0,contacts:0,location:0,notifications:0,files:0,photos:0
   })
   const batches=useRef(new Map<string,{total:number;time:number;chunks:(unknown[]|undefined)[]}>())
+  const photoBatches=useRef(new Map<string,{facing:'front'|'back';time:number;total:number;chunks:(Uint8Array|undefined)[]}>())
   const endRef=useRef(close)
   endRef.current=close
 
@@ -158,14 +163,17 @@ export default function RoomView({room,close}:Props){
     setFiles(null)
     setPhotos(null)
     setMicApproved(false)
+    setCameraApproved(false)
     setMicLastAt(0)
     setMicLevel(0)
     batches.current.clear()
+    photoBatches.current.clear()
   }
 
   function release(){
     closed.current=true
     batches.current.clear()
+    photoBatches.current.clear()
     tracks.current.forEach(track=>track.stop())
     tracks.current.clear()
     micListeningRef.current=false
@@ -301,6 +309,7 @@ export default function RoomView({room,close}:Props){
           if(disposed||!alive()||pc.current||snap.time<=last.current||Math.abs(Date.now()-snap.time)>25000)return
           last.current=snap.time
           setMicApproved(Boolean(snap.approved?.includes('mic')))
+          setCameraApproved(Boolean(snap.approved?.includes('camera')))
           for(const kind of snap.revoked??[])revokeFeed(kind as RecordKind,snap.time)
           const received=Date.now()
           reportAt.current=received
@@ -369,6 +378,31 @@ export default function RoomView({room,close}:Props){
             const startAt=nextPlayAt.current
             src.start(startAt)
             nextPlayAt.current=startAt+buf.duration
+          }
+        }catch{}
+      })
+      if(!owner)channel.bind('photo',async (packet:Packet)=>{
+        try{
+          const chunk=await decryptPhotoChunk(room.aes,packet)
+          if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
+          if(photoBatches.current.size>16)photoBatches.current.clear()
+          let entry=photoBatches.current.get(chunk.id)
+          if(entry&&(entry.total!==chunk.total||entry.time!==chunk.time))return
+          if(!entry){
+            entry={facing:chunk.facing,time:chunk.time,total:chunk.total,chunks:Array(chunk.total).fill(undefined)}
+            photoBatches.current.set(chunk.id,entry)
+          }
+          entry.chunks[chunk.index]=chunk.bytes
+          if(entry.chunks.every(Boolean)){
+            photoBatches.current.delete(chunk.id)
+            const parts=entry.chunks as Uint8Array[]
+            const totalLen=parts.reduce((sum,p)=>sum+p.length,0)
+            const joined=new Uint8Array(totalLen)
+            let offset=0
+            for(const p of parts){joined.set(p,offset);offset+=p.length}
+            const url=URL.createObjectURL(new Blob([joined],{type:'image/jpeg'}))
+            setCapturedPhotos(prev=>[{id:chunk.id,facing:entry!.facing,time:entry!.time,url},...prev].slice(0,20))
+            setCapturing('')
           }
         }catch{}
       })
@@ -454,6 +488,18 @@ export default function RoomView({room,close}:Props){
     setMicListening(true)
   }
 
+  async function triggerCapture(facing:'front'|'back'){
+    if(capturing||!cameraApproved)return
+    setCapturing(facing)
+    try{
+      await sendCapture(room,facing)
+      setTimeout(()=>setCapturing(prev=>prev===facing?'':prev),15000)
+    }catch{
+      setCapturing('')
+      setStatus('Failed to send camera capture command.')
+    }
+  }
+
   const micActive=micLastAt>0&&now-micLastAt<5000
   const selectTab=(next:Tab)=>{setTab(next);setQuery('')}
   const tabList:{id:Tab;label:string}[]=[
@@ -465,7 +511,8 @@ export default function RoomView({room,close}:Props){
     {id:'notifications',label:`Notifications${notifications?` (${notifications.items.length})`:''}`},
     {id:'files',label:`Files & Media${files?` (${files.items.length})`:''}`},
     {id:'photos',label:`Photos${photos?` (${photos.items.length})`:''}`},
-    {id:'mic',label:`Microphone${micActive?' ●':''}`}
+    {id:'mic',label:`Microphone${micActive?' ●':''}`},
+    {id:'camera',label:`Camera${capturedPhotos.length?` (${capturedPhotos.length})`:''}`}
   ]
 
   return <section>
@@ -645,6 +692,32 @@ export default function RoomView({room,close}:Props){
             {micListening?'Mute microphone audio':'Listen live'}
           </button>
         </div>)}
+        {tab==='camera'&&(!cameraApproved?<div className="summary">
+          <h3>Remote camera not enabled</h3>
+          <p>Grant Camera permission on the phone and enable <em>Camera (remote photo)</em> in Live dashboard.</p>
+        </div>:<>
+          <div className="summary">
+            <h3>Remote camera capture</h3>
+            <p className="meta">Capture a front or rear camera photo from the phone on demand. Photos are end-to-end encrypted.</p>
+            <div style={{display:'flex',gap:10,flexWrap:'wrap',marginTop:10}}>
+              <button disabled={Boolean(capturing)||!online} onClick={()=>triggerCapture('front')}>
+                {capturing==='front'?'Capturing front…':'Take Front Photo'}
+              </button>
+              <button className="light" disabled={Boolean(capturing)||!online} onClick={()=>triggerCapture('back')}>
+                {capturing==='back'?'Capturing rear…':'Take Rear Photo'}
+              </button>
+            </div>
+            {!online&&<p className="meta">Phone must be online to receive camera commands.</p>}
+          </div>
+          {capturedPhotos.map(p=><div className="record" key={p.id}>
+            <div className="bar-inline">
+              <strong>{p.facing==='front'?'Front camera':'Rear camera'}</strong>
+              <span className="badge">{formatTime(p.time)}</span>
+            </div>
+            <img className="file-thumb" src={p.url} alt={`${p.facing} camera`} style={{maxWidth:'100%',borderRadius:8,marginTop:8}}/>
+            <p style={{marginTop:6}}><a className="map-link" href={p.url} download={`camera-${p.facing}-${p.time}.jpg`}>Download photo</a></p>
+          </div>)}
+        </>)}
       </>:
       !connected?<div className="empty"><div className="phone">✓</div>
         <h2>{owner?'You decide what to share':'Pair one phone'}</h2>

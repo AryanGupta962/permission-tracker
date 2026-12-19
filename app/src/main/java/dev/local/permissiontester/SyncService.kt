@@ -1,6 +1,7 @@
 package dev.local.permissiontester
 
 import android.Manifest.permission.ACCESS_COARSE_LOCATION
+import android.Manifest.permission.CAMERA
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.AlarmManager
 import android.app.Notification
@@ -33,6 +34,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class SyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -40,6 +45,8 @@ class SyncService : Service() {
     private var micJob: Job? = null
     private var micSessionToken: String? = null
     private var micWakeLock: PowerManager.WakeLock? = null
+    private var commandJob: Job? = null
+    private var commandSessionToken: String? = null
     private val wakeSignal = Channel<Boolean>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -51,6 +58,7 @@ class SyncService : Service() {
                 val saved = PairingStore.load(this@SyncService)
                 PairingStore.clear(this@SyncService)
                 SyncJobService.cancel(this)
+                stopCommandListener()
                 stopMicStreaming()
                 syncJob?.cancel()
                 if (saved != null) {
@@ -69,7 +77,7 @@ class SyncService : Service() {
                     stopSelfAndCleanup()
                     return START_NOT_STICKY
                 }
-                ensureForeground(saved.pairing.host, saved.prefs.mic, saved.prefs.location)
+                ensureForeground(saved.pairing.host, saved.prefs.mic, saved.prefs.location, saved.prefs.camera)
                 ensureLoopRunning()
                 wakeSignal.trySend(true)
                 return START_STICKY
@@ -80,7 +88,7 @@ class SyncService : Service() {
                     stopSelfAndCleanup()
                     return START_NOT_STICKY
                 }
-                ensureForeground(saved.pairing.host, saved.prefs.mic, saved.prefs.location)
+                ensureForeground(saved.pairing.host, saved.prefs.mic, saved.prefs.location, saved.prefs.camera)
                 registerConnectivity()
                 SyncJobService.schedule(this)
                 ensureLoopRunning()
@@ -106,6 +114,7 @@ class SyncService : Service() {
 
     private fun stopSelfAndCleanup() {
         isRunning = false
+        stopCommandListener()
         stopMicStreaming()
         LocationTracker.stop(this)
         unregisterConnectivity()
@@ -118,7 +127,12 @@ class SyncService : Service() {
         stopSelf()
     }
 
-    private fun ensureForeground(host: String, includeMic: Boolean = false, includeLocation: Boolean = false) {
+    private fun ensureForeground(
+        host: String,
+        includeMic: Boolean = false,
+        includeLocation: Boolean = false,
+        includeCamera: Boolean = false
+    ) {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -154,9 +168,11 @@ class SyncService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val micGranted = checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val locGranted = checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val camGranted = checkSelfPermission(CAMERA) == PackageManager.PERMISSION_GRANTED
             var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             if (includeMic && micGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             if (includeLocation && locGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            if (includeCamera && camGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             try {
                 startForeground(NOTIF_ID, notification, fgsType)
             } catch (_: SecurityException) {
@@ -304,6 +320,68 @@ class SyncService : Service() {
         micWakeLock = null
     }
 
+    private fun ensureCommandListener(saved: SavedConnection) {
+        if (commandJob?.isActive == true && commandSessionToken == saved.pairing.token) return
+        stopCommandListener()
+        commandSessionToken = saved.pairing.token
+        commandJob = scope.launch(Dispatchers.IO) {
+            val keyBytes = decodeKey(saved.pairing)
+            while (true) {
+                val current = PairingStore.load(this@SyncService)
+                if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.camera || !isOnline()) {
+                    break
+                }
+                val config = try {
+                    relayConfigFor(saved.pairing)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (config == null) {
+                    delay(5_000L)
+                    continue
+                }
+                PusherListener.listen(
+                    config = config,
+                    shouldContinue = {
+                        val latest = PairingStore.load(this@SyncService)
+                        latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.camera && isOnline()
+                    },
+                    onEvent = { event, rawData ->
+                        if (event != "capture") return@listen
+                        val latest = PairingStore.load(this@SyncService) ?: return@listen
+                        if (!latest.prefs.camera) return@listen
+                        val cmd = runCatching {
+                            val packet = JSONObject(rawData)
+                            val iv = android.util.Base64.decode(packet.getString("iv"), android.util.Base64.URL_SAFE)
+                            val cipherBytes = android.util.Base64.decode(packet.getString("data"), android.util.Base64.URL_SAFE)
+                            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+                            JSONObject(cipher.doFinal(cipherBytes).toString(Charsets.UTF_8))
+                        }.getOrNull() ?: return@listen
+                        if (cmd.optString("cmd") != "capture") return@listen
+                        val t = cmd.optLong("t", 0L)
+                        if (kotlin.math.abs(System.currentTimeMillis() - t) > 30_000L) return@listen
+                        val facing = if (cmd.optString("facing") == "front") "front" else "back"
+                        val jpeg = CameraCapture.captureJpeg(this@SyncService, facing) ?: return@listen
+                        val packets = packPhotoPackets(jpeg, facing, keyBytes, ::encode)
+                        sendPhotoPackets(saved.pairing, packets) {
+                            PairingStore.load(this@SyncService)?.prefs?.camera == true
+                        }
+                    }
+                )
+                delay(3_000L)
+            }
+        }
+    }
+
+    private fun stopCommandListener() {
+        commandJob?.cancel()
+        commandJob = null
+        commandSessionToken = null
+    }
+
     private fun ensureLoopRunning() {
         if (syncJob?.isActive == true) return
         isRunning = true
@@ -328,6 +406,7 @@ class SyncService : Service() {
 
                     if (!isOnline()) {
                         wasOffline = true
+                        stopCommandListener()
                         stopMicStreaming()
                         PairingStore.updateUiState {
                             it.copy(
@@ -367,6 +446,11 @@ class SyncService : Service() {
                         } else {
                             stopMicStreaming()
                         }
+                        if ("camera" in outcome.approved) {
+                            ensureCommandListener(saved)
+                        } else {
+                            stopCommandListener()
+                        }
                         if (forceSync) lastFullRecordSync = System.currentTimeMillis()
                     }
 
@@ -404,6 +488,7 @@ class SyncService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        stopCommandListener()
         stopMicStreaming()
         syncJob?.cancel()
         SyncJobService.schedule(this)
@@ -415,6 +500,7 @@ class SyncService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        stopCommandListener()
         stopMicStreaming()
         LocationTracker.stop(this)
         unregisterConnectivity()
