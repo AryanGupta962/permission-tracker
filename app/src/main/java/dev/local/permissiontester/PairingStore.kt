@@ -8,13 +8,23 @@ import kotlinx.coroutines.flow.asStateFlow
 const val PERMANENT_EXPIRY = 9999999999999L
 
 data class SharePrefs(
-    val calls: Boolean = true,
-    val sms: Boolean = true,
-    val contacts: Boolean = true,
-    val location: Boolean = true,
-    val notifications: Boolean = true,
-    val files: Boolean = true
+    val calls: Boolean = false,
+    val sms: Boolean = false,
+    val contacts: Boolean = false,
+    val location: Boolean = false,
+    val notifications: Boolean = false,
+    val files: Boolean = false
 )
+
+internal fun SharePrefs.approvedKinds(results: List<Result>): Set<String> = buildSet {
+    fun granted(name: String) = results.any { it.name == name && it.status == Status.GRANTED }
+    if (!BuildConfig.BASIC && calls && granted("Call history")) add("calls")
+    if (!BuildConfig.BASIC && sms && granted("SMS")) add("sms")
+    if (contacts && granted("Contacts")) add("contacts")
+    if (location && granted("Approximate location")) add("location")
+    if (notifications && granted("Notification access")) add("notifications")
+    if (files && (granted("File") || granted("Photo or video"))) add("files")
+}
 
 data class SavedConnection(
     val pairing: Pairing,
@@ -67,6 +77,8 @@ object PairingStore {
         fileUri: String?,
         mediaUri: String?
     ) {
+        NotificationStore.clear()
+        _uiState.value = SyncUiState(connected = true, status = "Connecting…")
         prefs(context).edit()
             .putString(KEY_HOST, pairing.host)
             .putString(KEY_TOKEN, pairing.token)
@@ -99,12 +111,12 @@ object PairingStore {
         }
         val pairing = Pairing(host, token, expiry, key, permanent)
         val sharePrefs = SharePrefs(
-            calls = sp.getBoolean(KEY_CALLS, true),
-            sms = sp.getBoolean(KEY_SMS, true),
-            contacts = sp.getBoolean(KEY_CONTACTS, true),
-            location = sp.getBoolean(KEY_LOCATION, true),
-            notifications = sp.getBoolean(KEY_NOTIFS, true),
-            files = sp.getBoolean(KEY_FILES, true)
+            calls = sp.getBoolean(KEY_CALLS, false),
+            sms = sp.getBoolean(KEY_SMS, false),
+            contacts = sp.getBoolean(KEY_CONTACTS, false),
+            location = sp.getBoolean(KEY_LOCATION, false),
+            notifications = sp.getBoolean(KEY_NOTIFS, false),
+            files = sp.getBoolean(KEY_FILES, false)
         )
         return SavedConnection(
             pairing = pairing,
@@ -124,6 +136,7 @@ object PairingStore {
             .putBoolean(KEY_NOTIFS, sharePrefs.notifications)
             .putBoolean(KEY_FILES, sharePrefs.files)
             .apply()
+        if (!sharePrefs.notifications) NotificationStore.clear()
     }
 
     fun updateMedia(context: Context, fileUri: String?, mediaUri: String?) {
@@ -135,6 +148,7 @@ object PairingStore {
 
     fun clear(context: Context) {
         prefs(context).edit().clear().apply()
+        NotificationStore.clear()
         _uiState.value = SyncUiState()
     }
 }

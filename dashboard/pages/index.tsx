@@ -57,6 +57,7 @@ export default function Home(){
   }
   async function login(event:FormEvent<HTMLFormElement>){
     event.preventDefault()
+    const current=generation.current
     const form=event.currentTarget
     const values=new FormData(form)
     form.reset()
@@ -66,6 +67,7 @@ export default function Home(){
       const auth=await authClient()
       const result=await signInWithEmailAndPassword(auth,String(values.get('email')),String(values.get('password')))
       const saved=await loadPermanentRooms(result.user.uid)
+      if(current!==generation.current)return
       if(saved.length){
         setUser(result.user)
         setRooms(saved)
@@ -88,7 +90,7 @@ export default function Home(){
     <main>
       <div className="title">
         <div><h1>{owner?'Your sharing controls':'Device sessions'}</h1>
-          <p>{owner?'15 minutes maximum · Keep this tab visible. Hiding it ends active sharing.':
+          <p>{owner?'Keep this tab visible. Hiding it ends the browser session.':
             'Permanent connections · Paired devices stay connected and sync whenever the phone owner comes online.'}</p>
         </div>
         {user&&<button disabled={busy||rooms.length>=5} onClick={()=>add(user)}>+ Pair phone · {rooms.length}/5</button>}
@@ -119,7 +121,7 @@ export default function Home(){
           <div className="bar"><strong>How it works</strong><span className="live">Encrypted</span></div>
           <div className="summary"><h2>01 &nbsp; Invite one owner</h2><p>Send a different private link to each phone. Compare the viewer UID before joining.</p></div>
           <div className="summary"><h2>02 &nbsp; Review together</h2><p>Each owner chooses a permission report or a private session. Camera and microphone start off.</p></div>
-          <div className="summary"><h2>03 &nbsp; End at any time</h2><p>Shared items expire after one minute. Either participant can disconnect.</p></div>
+          <div className="summary"><h2>03 &nbsp; End at any time</h2><p>One-off browser items expire after one minute. Android records stay visible while the phone is offline.</p></div>
         </article>
       </section>}
       {rooms.map(room=><RoomView key={room.id} room={room} close={()=>{
@@ -128,7 +130,7 @@ export default function Home(){
           if(user)savePermanentRooms(user.uid,next)
           return next
         })
-        setError('Device '+room.id.slice(0,8)+' unpaired. Create a fresh invitation to pair again.')
+        setError(owner?'Browser session ended.':'Device '+room.id.slice(0,8)+' removed from this browser. To stop Android sync, disconnect on the phone.')
       }}/>)}
       {user&&!rooms.length&&<p>No sessions open.</p>}
       <footer>Permission reports can be saved separately. Private shares have no download or history.</footer>

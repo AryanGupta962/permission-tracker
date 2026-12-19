@@ -44,7 +44,7 @@ class SyncService : Service() {
                 if (saved != null) {
                     scope.launch(Dispatchers.IO) {
                         runCatching { sendSnapshot(saved.pairing, emptyList(), stop = true) }
-                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                        withContext(Dispatchers.Main) { stopSelf(startId) }
                     }
                 } else {
                     stopSelfAndCleanup()
@@ -214,8 +214,9 @@ class SyncService : Service() {
                 val mediaUri = saved.mediaUri?.let(Uri::parse)
                 val results = collectPermissionResults(this@SyncService, fileUri, mediaUri)
 
+                val approved = saved.prefs.approvedKinds(results)
                 val snapCode = try {
-                    withContext(Dispatchers.IO) { sendSnapshot(session, results) }
+                    withContext(Dispatchers.IO) { sendSnapshot(session, results, approved) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -237,18 +238,13 @@ class SyncService : Service() {
                 var updatedAny = false
                 if (snapCode == 204) {
                     val keyBytes = decodeKey(session)
-                    val callGranted = !BuildConfig.BASIC && results.any { it.name == "Call history" && it.status == Status.GRANTED }
-                    val smsGranted = !BuildConfig.BASIC && results.any { it.name == "SMS" && it.status == Status.GRANTED }
-                    val contactsGranted = results.any { it.name == "Contacts" && it.status == Status.GRANTED }
-                    val locationGranted = results.any { it.name == "Approximate location" && it.status == Status.GRANTED }
-                    val notifGranted = results.any { it.name == "Notification access" && it.status == Status.GRANTED }
                     val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
                     val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
-                    val filesGranted = fileGranted || mediaGranted
 
-                    suspend fun syncKind(kind: String, enabled: Boolean, loader: () -> List<String>): Boolean {
+                    suspend fun syncKind(kind: String, loader: () -> List<String>): Boolean {
+                        if (PairingStore.load(this@SyncService) != saved) return false
                         val st = states.getOrPut(kind) { ResourceSyncState() }
-                        if (enabled) {
+                        if (kind in approved) {
                             val serialized = withContext(Dispatchers.IO) { loader() }
                             val digest = serialized.joinToString("\n")
                             if (forceSync || !st.onDashboard || digest != st.lastDigest) {
@@ -256,7 +252,7 @@ class SyncService : Service() {
                                     packRecordPackets(kind, serialized, keyBytes, ::encode)
                                 }
                                 val code = try {
-                                    sendRecordPackets(session, packets)
+                                    sendRecordPackets(session, packets) { PairingStore.load(this@SyncService) == saved }
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (_: Exception) {
@@ -276,7 +272,7 @@ class SyncService : Service() {
                                 packRecordPackets(kind, emptyList(), keyBytes, ::encode, cleared = true)
                             }
                             val code = try {
-                                sendRecordPackets(session, packets)
+                                sendRecordPackets(session, packets) { PairingStore.load(this@SyncService) == saved }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
@@ -287,29 +283,30 @@ class SyncService : Service() {
                                 st.lastDigest = null
                                 st.count = null
                                 return true
+                            } else if (code == 401 || code == 403) {
+                                throw CancellationException("Session rejected")
                             }
                         }
                         return false
                     }
 
                     try {
-                        val p = saved.prefs
-                        if (syncKind("calls", p.calls && callGranted) {
+                        if (syncKind("calls") {
                                 readCallLogs(MAX_SHARED_RECORDS).map { it.toJson() }
                             }) updatedAny = true
-                        if (syncKind("sms", p.sms && smsGranted) {
+                        if (syncKind("sms") {
                                 readSmsMessages(MAX_SHARED_RECORDS).map { it.toJson() }
                             }) updatedAny = true
-                        if (syncKind("contacts", p.contacts && contactsGranted) {
+                        if (syncKind("contacts") {
                                 readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
                             }) updatedAny = true
-                        if (syncKind("location", p.location && locationGranted) {
+                        if (syncKind("location") {
                                 readLastLocation().map { it.toJson() }
                             }) updatedAny = true
-                        if (syncKind("notifications", p.notifications && notifGranted) {
+                        if (syncKind("notifications") {
                                 readNotifications(MAX_SHARED_NOTIFICATIONS).map { it.toJson() }
                             }) updatedAny = true
-                        if (syncKind("files", p.files && filesGranted) {
+                        if (syncKind("files") {
                                 readSelectedFiles(
                                     if (fileGranted) fileUri else null,
                                     if (mediaGranted) mediaUri else null
@@ -353,6 +350,14 @@ class SyncService : Service() {
                 }
             }
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        syncJob?.cancel()
+        PairingStore.updateUiState {
+            it.copy(online = false, status = "Android paused background sync. Open the app to resume.")
+        }
+        stopSelfAndCleanup()
     }
 
     override fun onDestroy() {

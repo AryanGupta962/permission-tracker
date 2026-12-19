@@ -6,11 +6,15 @@ export function encode(bytes){
 }
 export async function decrypt(key,packet){
   const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},key,decode(packet.data))
-  const {checks,device,time}=JSON.parse(new TextDecoder().decode(raw))
-  if(typeof device!=='string'||!Number.isSafeInteger(time)||!checks||typeof checks!=='object'||
+  const {checks,device,time,approved}=JSON.parse(new TextDecoder().decode(raw))
+  if(typeof device!=='string'||!Number.isSafeInteger(time)||!checks||Array.isArray(checks)||typeof checks!=='object'||
     Object.values(checks).some(v=>!['Denied','Granted','Restricted','Unsupported','No selection'].includes(v)))
     throw new Error('Invalid report')
-  return {checks,device,time}
+  // Older Android builds only send explicit clear events.
+  if(approved===undefined)return {checks,device,time}
+  if(!Array.isArray(approved)||approved.some(kind=>!RECORD_KINDS.includes(kind)))
+    throw new Error('Invalid sharing choices')
+  return {checks,device,time,revoked:RECORD_KINDS.filter(kind=>!approved.includes(kind))}
 }
 
 async function gunzip(bytes){
@@ -30,6 +34,7 @@ export async function decryptRecords(key,packet){
     throw new Error('Invalid chunk bounds')
   if(!Number.isSafeInteger(time))throw new Error('Invalid time')
   if(typeof cleared!=='boolean'||!Array.isArray(items)||items.length>200)throw new Error('Invalid items')
+  if(cleared&&(total!==1||items.length!==0))throw new Error('Invalid clear')
   const valid=kind==='calls'
     ?items.every(x=>x&&typeof x==='object'&&typeof x.number==='string'&&typeof x.name==='string'&&
       typeof x.type==='string'&&Number.isSafeInteger(x.date)&&Number.isSafeInteger(x.duration)&&x.duration>=0)
@@ -41,8 +46,9 @@ export async function decryptRecords(key,packet){
       Array.isArray(x.numbers)&&x.numbers.every(n=>typeof n==='string')&&
       Array.isArray(x.emails)&&x.emails.every(e=>typeof e==='string'))
     :kind==='location'
-    ?items.every(x=>x&&typeof x==='object'&&typeof x.latitude==='number'&&typeof x.longitude==='number'&&
-      typeof x.accuracy==='number'&&x.accuracy>=0&&typeof x.provider==='string'&&Number.isSafeInteger(x.time))
+    ?items.every(x=>x&&typeof x==='object'&&Number.isFinite(x.latitude)&&Math.abs(x.latitude)<=90&&
+      Number.isFinite(x.longitude)&&Math.abs(x.longitude)<=180&&
+      Number.isFinite(x.accuracy)&&x.accuracy>=0&&typeof x.provider==='string'&&Number.isSafeInteger(x.time))
     :kind==='notifications'
     ?items.every(x=>x&&typeof x==='object'&&typeof x.app==='string'&&typeof x.packageName==='string'&&
       typeof x.title==='string'&&typeof x.text==='string'&&Number.isSafeInteger(x.time))

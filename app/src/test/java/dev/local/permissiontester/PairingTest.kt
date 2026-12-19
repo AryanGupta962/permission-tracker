@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PairingTest {
+    @Test fun newPairingRequiresExplicitResourceChoices() {
+        assertEquals(SharePrefs(false, false, false, false, false, false), SharePrefs())
+    }
+
+    @Test fun feedsRequireBothConsentAndCurrentPermission() {
+        val checks = listOf(
+            Result("Contacts", Status.GRANTED, ""),
+            Result("Approximate location", Status.DENIED, ""),
+            Result("Photo or video", Status.GRANTED, ""),
+            Result("SMS", Status.GRANTED, "")
+        )
+        assertTrue(SharePrefs().approvedKinds(checks).isEmpty())
+        val choices = SharePrefs(location = true, files = true, sms = true)
+        val expected = if (BuildConfig.BASIC) setOf("files") else setOf("files", "sms")
+        assertEquals(expected, choices.approvedKinds(checks))
+        assertTrue(choices.approvedKinds(emptyList()).isEmpty())
+    }
+
     @Test fun pairingIsHttpsOnlyAndTimeLimited() {
         val expiry = 1900000000000L
         val link = "https://dashboard.example/#" + "a".repeat(32) + ".$expiry." +

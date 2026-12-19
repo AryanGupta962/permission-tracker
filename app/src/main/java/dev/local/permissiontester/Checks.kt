@@ -109,6 +109,7 @@ class AccessProbe : android.service.notification.NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+        if (PairingStore.load(this)?.prefs?.notifications != true) return
         val record = sbn?.toNotificationRecord(this) ?: return
         NotificationStore.record(record)
     }
@@ -160,5 +161,5 @@ fun Context.notificationCheck(): Result {
     val available = Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
         .resolveActivity(packageManager) != null
     return Result("Notification access", permissionStatus(enabled || available, enabled, null),
-        "Special access can expose private notifications. Only approval is checked.")
+        "Special access can expose private notifications. Enable notification sharing separately in Live dashboard.")
 }

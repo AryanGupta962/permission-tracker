@@ -88,10 +88,11 @@ private fun postPacket(pair: Pairing, iv: String, data: String, event: String? =
     } finally { connection.disconnect() }
 }
 
-internal fun sendSnapshot(pair: Pairing, results: List<Result>, stop: Boolean = false): Int {
+internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<String> = emptySet(), stop: Boolean = false): Int {
     val checks = JSONObject()
     results.forEach { checks.put(it.name, it.status.label) }
     val body = if (stop) "session-ended" else JSONObject().put("checks", checks).put("device", device)
+        .put("approved", org.json.JSONArray(approved))
         .put("time", System.currentTimeMillis()).toString()
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(decodeKey(pair), "AES"))
@@ -103,10 +104,11 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, stop: Boolean = 
     )
 }
 
-internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>): Int {
+internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
     var lastCode = 204
     for ((index, packet) in packets.withIndex()) {
         lastCode = withContext(Dispatchers.IO) {
+            if (!stillApproved()) return@withContext 0
             postPacket(pair, packet.iv, packet.data, "records")
         }
         if (lastCode != 204) return lastCode
@@ -173,24 +175,15 @@ fun LivePanel(
     val cameraGranted = results.any { it.name == "Camera" && it.status == Status.GRANTED }
     val micGranted = results.any { it.name == "Microphone" && it.status == Status.GRANTED }
 
-    // Any resource granted by the owner defaults to ON so allowed resources sync automatically.
-    var shareCalls by remember { mutableStateOf(initialSaved?.prefs?.calls ?: callGranted) }
-    var shareSms by remember { mutableStateOf(initialSaved?.prefs?.sms ?: smsGranted) }
-    var shareContacts by remember { mutableStateOf(initialSaved?.prefs?.contacts ?: contactsGranted) }
-    var shareLocation by remember { mutableStateOf(initialSaved?.prefs?.location ?: locationGranted) }
-    var shareNotifs by remember { mutableStateOf(initialSaved?.prefs?.notifications ?: notifGranted) }
-    var shareFiles by remember { mutableStateOf(initialSaved?.prefs?.files ?: filesGranted) }
+    // Permission grants allow local access. Each invitation needs its own sharing choices.
+    var choices by remember(input, sharing) {
+        mutableStateOf(if (sharing != null) PairingStore.load(context)?.prefs ?: SharePrefs() else SharePrefs())
+    }
+    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles) = choices
 
     val syncUiState by PairingStore.uiState.collectAsState()
     val syncCounts = syncUiState.counts
     val recordStatus = syncUiState.recordStatus
-
-    LaunchedEffect(callGranted) { if (sharing == null) shareCalls = callGranted }
-    LaunchedEffect(smsGranted) { if (sharing == null) shareSms = smsGranted }
-    LaunchedEffect(contactsGranted) { if (sharing == null) shareContacts = contactsGranted }
-    LaunchedEffect(locationGranted) { if (sharing == null) shareLocation = locationGranted }
-    LaunchedEffect(notifGranted) { if (sharing == null) shareNotifs = notifGranted }
-    LaunchedEffect(filesGranted) { if (sharing == null) shareFiles = filesGranted }
 
     LaunchedEffect(input, verifying) {
         if (!verifying || pair == null) return@LaunchedEffect
@@ -203,25 +196,17 @@ fun LivePanel(
     }
 
     // Keep UI state in sync if background service clears an expired/rejected session.
-    LaunchedEffect(active, syncUiState.connected) {
+    LaunchedEffect(active, sharing, syncUiState.connected) {
         if (sharing != null && PairingStore.load(context) == null) {
             sharing = null
+            status = "Sharing ended."
         }
     }
 
-    fun persistPrefsAndSync(
-        calls: Boolean = shareCalls,
-        sms: Boolean = shareSms,
-        contacts: Boolean = shareContacts,
-        location: Boolean = shareLocation,
-        notifs: Boolean = shareNotifs,
-        files: Boolean = shareFiles
-    ) {
+    fun setChoices(next: SharePrefs) {
+        choices = next
         if (sharing != null) {
-            PairingStore.updatePrefs(
-                context,
-                SharePrefs(calls, sms, contacts, location, notifs, files)
-            )
+            PairingStore.updatePrefs(context, next)
             SyncService.syncNow(context)
         }
     }
@@ -233,7 +218,7 @@ fun LivePanel(
             Text("Live dashboard", style = MaterialTheme.typography.titleMedium)
             val session = sharing
             if (session == null) {
-                Text("Once you grant permission for a resource and approve sharing below, the paired dashboard viewer can see everything from those allowed resources (end-to-end encrypted, never stored on the server).",
+                Text("Pairing shares your device model, Android version and permission statuses. Select any additional records to share. Permanent sharing continues in the background until you disconnect.",
                     style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(input, { input = it.trim().take(512) }, singleLine = true,
                     label = { Text("Private pairing link") }, visualTransformation = PasswordVisualTransformation(),
@@ -255,44 +240,44 @@ fun LivePanel(
                                 title = "Call logs (latest $MAX_SHARED_RECORDS)",
                                 subtitle = if (callGranted) "Granted • number, name, type, time, duration"
                                     else "Grant Call history permission below",
-                                checked = shareCalls, enabled = callGranted,
-                                onCheckedChange = { shareCalls = it }
+                                checked = shareCalls, enabled = callGranted || shareCalls,
+                                onCheckedChange = { setChoices(choices.copy(calls = it)) }
                             )
                             ApprovalToggleRow(
                                 title = "SMS messages (latest $MAX_SHARED_RECORDS)",
                                 subtitle = if (smsGranted) "Granted • sender, type, time, message body"
                                     else "Grant SMS permission below",
-                                checked = shareSms, enabled = smsGranted,
-                                onCheckedChange = { shareSms = it }
+                                checked = shareSms, enabled = smsGranted || shareSms,
+                                onCheckedChange = { setChoices(choices.copy(sms = it)) }
                             )
                         }
                         ApprovalToggleRow(
                             title = "Contacts (up to $MAX_SHARED_CONTACTS)",
                             subtitle = if (contactsGranted) "Granted • names, phone numbers, emails"
                                 else "Grant Contacts permission below",
-                            checked = shareContacts, enabled = contactsGranted,
-                            onCheckedChange = { shareContacts = it }
+                            checked = shareContacts, enabled = contactsGranted || shareContacts,
+                            onCheckedChange = { setChoices(choices.copy(contacts = it)) }
                         )
                         ApprovalToggleRow(
                             title = "Approximate location",
                             subtitle = if (locationGranted) "Granted • last known coordinates & accuracy"
                                 else "Grant Approximate location permission below",
-                            checked = shareLocation, enabled = locationGranted,
-                            onCheckedChange = { shareLocation = it }
+                            checked = shareLocation, enabled = locationGranted || shareLocation,
+                            onCheckedChange = { setChoices(choices.copy(location = it)) }
                         )
                         ApprovalToggleRow(
                             title = "Notifications (latest $MAX_SHARED_NOTIFICATIONS)",
                             subtitle = if (notifGranted) "Granted • active & recent notifications"
                                 else "Grant Notification access below",
-                            checked = shareNotifs, enabled = notifGranted,
-                            onCheckedChange = { shareNotifs = it }
+                            checked = shareNotifs, enabled = notifGranted || shareNotifs,
+                            onCheckedChange = { setChoices(choices.copy(notifications = it)) }
                         )
                         ApprovalToggleRow(
                             title = "Selected File / Photo & Video",
                             subtitle = if (filesGranted) "Selected • metadata and preview"
                                 else "Choose a file or photo/video below",
-                            checked = shareFiles, enabled = filesGranted,
-                            onCheckedChange = { shareFiles = it }
+                            checked = shareFiles, enabled = filesGranted || shareFiles,
+                            onCheckedChange = { setChoices(choices.copy(files = it)) }
                         )
                         if (cameraGranted || micGranted) {
                             Text(
@@ -304,12 +289,12 @@ fun LivePanel(
                         Button({
                             val approvedViewer = viewer ?: return@Button
                             val prefs = SharePrefs(
-                                calls = shareCalls,
-                                sms = shareSms,
-                                contacts = shareContacts,
-                                location = shareLocation,
-                                notifications = shareNotifs,
-                                files = shareFiles
+                                calls = shareCalls && callGranted,
+                                sms = shareSms && smsGranted,
+                                contacts = shareContacts && contactsGranted,
+                                location = shareLocation && locationGranted,
+                                notifications = shareNotifs && notifGranted,
+                                files = shareFiles && filesGranted
                             )
                             PairingStore.save(
                                 context,
@@ -327,7 +312,7 @@ fun LivePanel(
                         }) {
                             Text(
                                 if (pair.permanent) "Approve & connect permanently"
-                                else if (anySelected) "Approve & share all allowed data"
+                                else if (anySelected) "Approve & share selected data"
                                 else "Share permission states only"
                             )
                         }
@@ -352,48 +337,48 @@ fun LivePanel(
                         title = "Call logs",
                         subtitle = if (!callGranted) "Permission not granted"
                             else syncCounts["calls"]?.let { "Sharing $it entries" } ?: if (shareCalls) "Syncing…" else "Off",
-                        checked = shareCalls, enabled = callGranted,
-                        onCheckedChange = { shareCalls = it; persistPrefsAndSync(calls = it) }
+                        checked = shareCalls, enabled = callGranted || shareCalls,
+                        onCheckedChange = { setChoices(choices.copy(calls = it)) }
                     )
                     ApprovalToggleRow(
                         title = "SMS messages",
                         subtitle = if (!smsGranted) "Permission not granted"
                             else syncCounts["sms"]?.let { "Sharing $it messages" } ?: if (shareSms) "Syncing…" else "Off",
-                        checked = shareSms, enabled = smsGranted,
-                        onCheckedChange = { shareSms = it; persistPrefsAndSync(sms = it) }
+                        checked = shareSms, enabled = smsGranted || shareSms,
+                        onCheckedChange = { setChoices(choices.copy(sms = it)) }
                     )
                 }
                 ApprovalToggleRow(
                     title = "Contacts",
                     subtitle = if (!contactsGranted) "Permission not granted"
                         else syncCounts["contacts"]?.let { "Sharing $it contacts" } ?: if (shareContacts) "Syncing…" else "Off",
-                    checked = shareContacts, enabled = contactsGranted,
-                    onCheckedChange = { shareContacts = it; persistPrefsAndSync(contacts = it) }
+                    checked = shareContacts, enabled = contactsGranted || shareContacts,
+                    onCheckedChange = { setChoices(choices.copy(contacts = it)) }
                 )
                 ApprovalToggleRow(
                     title = "Approximate location",
                     subtitle = if (!locationGranted) "Permission not granted"
                         else syncCounts["location"]?.let { if (it > 0) "Sharing last known location" else "No cached location yet" }
                             ?: if (shareLocation) "Syncing…" else "Off",
-                    checked = shareLocation, enabled = locationGranted,
-                    onCheckedChange = { shareLocation = it; persistPrefsAndSync(location = it) }
+                    checked = shareLocation, enabled = locationGranted || shareLocation,
+                    onCheckedChange = { setChoices(choices.copy(location = it)) }
                 )
                 ApprovalToggleRow(
                     title = "Notifications",
                     subtitle = if (!notifGranted) "Permission not granted"
                         else syncCounts["notifications"]?.let { "Sharing $it notifications" } ?: if (shareNotifs) "Syncing…" else "Off",
-                    checked = shareNotifs, enabled = notifGranted,
-                    onCheckedChange = { shareNotifs = it; persistPrefsAndSync(notifs = it) }
+                    checked = shareNotifs, enabled = notifGranted || shareNotifs,
+                    onCheckedChange = { setChoices(choices.copy(notifications = it)) }
                 )
                 ApprovalToggleRow(
                     title = "Selected File / Photo & Video",
                     subtitle = if (!filesGranted) "Nothing selected"
                         else syncCounts["files"]?.let { "Sharing $it selected item(s)" } ?: if (shareFiles) "Syncing…" else "Off",
-                    checked = shareFiles, enabled = filesGranted,
-                    onCheckedChange = { shareFiles = it; persistPrefsAndSync(files = it) }
+                    checked = shareFiles, enabled = filesGranted || shareFiles,
+                    onCheckedChange = { setChoices(choices.copy(files = it)) }
                 )
                 if (anySelected) {
-                    OutlinedButton({ SyncService.syncNow(context) }) { Text("Sync all allowed data now") }
+                    OutlinedButton({ SyncService.syncNow(context) }) { Text("Sync selected data now") }
                 }
                 if (recordStatus.isNotBlank()) {
                     Text(recordStatus, style = MaterialTheme.typography.bodySmall)

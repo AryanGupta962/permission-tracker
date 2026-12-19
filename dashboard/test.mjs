@@ -29,6 +29,15 @@ test('decrypt only the authenticated snapshot',async()=>{
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(report)))
   const packet={iv:encode(iv),data:encode(new Uint8Array(data))}
   assert.deepEqual(await decrypt(key,packet),report)
+  const nextIv=crypto.getRandomValues(new Uint8Array(12))
+  const next=await crypto.subtle.encrypt({name:'AES-GCM',iv:nextIv},key,
+    new TextEncoder().encode(JSON.stringify({...report,approved:['contacts']})))
+  const snapshot=await decrypt(key,{iv:encode(nextIv),data:encode(new Uint8Array(next))})
+  assert.deepEqual(snapshot.revoked,['calls','sms','location','notifications','files'])
+  const invalidIv=crypto.getRandomValues(new Uint8Array(12))
+  const invalid=await crypto.subtle.encrypt({name:'AES-GCM',iv:invalidIv},key,
+    new TextEncoder().encode(JSON.stringify({...report,checks:[]})))
+  await assert.rejects(decrypt(key,{iv:encode(invalidIv),data:encode(new Uint8Array(invalid))}),/Invalid report/)
   iv[0]^=1
   await assert.rejects(decrypt(key,{...packet,iv:encode(iv)}))
 })
@@ -88,12 +97,18 @@ test('decryptRecords validates gzipped packets for all resource kinds',async()=>
   }
   const callsPayload={batch:'b1',kind:'calls',index:0,total:1,time:1700000000000,cleared:false,items:[{number:'+15551234',name:'Alex',type:'Incoming',date:1700000000000,duration:42}]}
   assert.deepEqual(await decryptRecords(key,await pack(callsPayload)),callsPayload)
+  const clear={...callsPayload,cleared:true,items:[]}
+  assert.deepEqual(await decryptRecords(key,await pack(clear)),clear)
+  await assert.rejects(decryptRecords(key,await pack({...clear,total:2})),/Invalid clear/)
+  await assert.rejects(decryptRecords(key,await pack({...callsPayload,cleared:true})),/Invalid clear/)
   const smsPayload={batch:'b2',kind:'sms',index:0,total:1,time:1700000000001,cleared:false,items:[{address:'+15559876',name:'Sam',body:'Hello',type:'Received',date:1700000000001,read:false}]}
   assert.deepEqual(await decryptRecords(key,await pack(smsPayload)),smsPayload)
   const contactsPayload={batch:'b3',kind:'contacts',index:0,total:1,time:1700000000002,cleared:false,items:[{name:'Alex',numbers:['+15551234'],emails:['alex@example.com']}]}
   assert.deepEqual(await decryptRecords(key,await pack(contactsPayload)),contactsPayload)
   const locationPayload={batch:'b4',kind:'location',index:0,total:1,time:1700000000003,cleared:false,items:[{latitude:28.6139,longitude:77.209,accuracy:25,provider:'network',time:1700000000003}]}
   assert.deepEqual(await decryptRecords(key,await pack(locationPayload)),locationPayload)
+  await assert.rejects(decryptRecords(key,await pack({...locationPayload,
+    items:[{...locationPayload.items[0],latitude:91}]})),/Invalid record item/)
   const notifPayload={batch:'b5',kind:'notifications',index:0,total:1,time:1700000000004,cleared:false,items:[{app:'Messages',packageName:'com.android.mms',title:'Sam',text:'Hey',time:1700000000004}]}
   assert.deepEqual(await decryptRecords(key,await pack(notifPayload)),notifPayload)
   const filesPayload={batch:'b6',kind:'files',index:0,total:1,time:1700000000005,cleared:false,items:[{kind:'file',name:'notes.txt',mimeType:'text/plain',size:128,previewType:'text',preview:'hello'}]}

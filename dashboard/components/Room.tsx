@@ -120,6 +120,24 @@ export default function RoomView({room,close}:Props){
   const endRef=useRef(close)
   endRef.current=close
 
+  function applyFeed(kind:RecordKind,value:unknown[]|null,time:number){
+    if(kind==='calls')setCalls(value?{items:value as CallRecord[],time}:null)
+    else if(kind==='sms')setSms(value?{items:value as SmsRecord[],time}:null)
+    else if(kind==='contacts')setContacts(value?{items:value as ContactRecord[],time}:null)
+    else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
+    else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
+    else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
+  }
+
+  function revokeFeed(kind:RecordKind,time:number){
+    if(time<lastRecordTime.current[kind])return
+    lastRecordTime.current[kind]=time
+    for(const key of batches.current.keys()){
+      if(key.startsWith(kind+':'))batches.current.delete(key)
+    }
+    applyFeed(kind,null,time)
+  }
+
   function clearFeeds(){
     setCalls(null)
     setSms(null)
@@ -228,7 +246,7 @@ export default function RoomView({room,close}:Props){
     const timer=setInterval(tick,500)
     const hidden=()=>{if(document.hidden&&!(permanent&&!owner)&&(owner||pc.current||last.current))end()}
     document.addEventListener('visibilitychange',hidden)
-    window.addEventListener('pagehide',end)
+    window.addEventListener('pagehide',release)
     async function listen(){
       const {default:Pusher}=await import('pusher-js')
       if(disposed)return
@@ -252,11 +270,10 @@ export default function RoomView({room,close}:Props){
         try{
           const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},room.aes,decode(packet.data))
           if(!disposed&&new TextDecoder().decode(raw)==='session-ended'){
-            if(permanent&&!owner){
-              reportAt.current=0
-              setOnline(false)
-              setStatus('Phone owner paused sharing')
-            }else end()
+            // An explicit disconnect revokes the pairing, even for permanent rooms.
+            clearFeeds()
+            setReport(null)
+            end()
           }
         }catch{}
       })
@@ -265,6 +282,7 @@ export default function RoomView({room,close}:Props){
           const snap=await decrypt(room.aes,packet)
           if(disposed||!alive()||pc.current||snap.time<=last.current||Math.abs(Date.now()-snap.time)>25000)return
           last.current=snap.time
+          for(const kind of snap.revoked??[])revokeFeed(kind as RecordKind,snap.time)
           const received=Date.now()
           reportAt.current=received
           setOnline(true)
@@ -277,24 +295,16 @@ export default function RoomView({room,close}:Props){
           const chunk=await decryptRecords(room.aes,packet)
           if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
           const kind=chunk.kind as RecordKind
-          if(chunk.time<lastRecordTime.current[kind])return
-          const apply=(value:unknown[]|null,time:number)=>{
-            if(kind==='calls')setCalls(value?{items:value as CallRecord[],time}:null)
-            else if(kind==='sms')setSms(value?{items:value as SmsRecord[],time}:null)
-            else if(kind==='contacts')setContacts(value?{items:value as ContactRecord[],time}:null)
-            else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
-            else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
-            else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
-          }
+          if(chunk.time<=lastRecordTime.current[kind])return
           if(chunk.cleared){
-            lastRecordTime.current[kind]=chunk.time
-            apply(null,chunk.time)
+            revokeFeed(kind,chunk.time)
             return
           }
           if(batches.current.size>16)batches.current.clear()
           const key=kind+':'+chunk.batch
           let entry=batches.current.get(key)
-          if(!entry||entry.total!==chunk.total){
+          if(entry&&(entry.total!==chunk.total||entry.time!==chunk.time))return
+          if(!entry){
             entry={total:chunk.total,time:chunk.time,chunks:Array(chunk.total).fill(undefined)}
             batches.current.set(key,entry)
           }
@@ -302,7 +312,7 @@ export default function RoomView({room,close}:Props){
           if(entry.chunks.every(Boolean)){
             batches.current.delete(key)
             lastRecordTime.current[kind]=entry.time
-            apply(entry.chunks.flat(),entry.time)
+            applyFeed(kind,entry.chunks.flat(),entry.time)
           }
         }catch{}
       })
@@ -325,7 +335,7 @@ export default function RoomView({room,close}:Props){
       disposed=true
       clearInterval(timer)
       document.removeEventListener('visibilitychange',hidden)
-      window.removeEventListener('pagehide',end)
+      window.removeEventListener('pagehide',release)
       disconnect()
       release()
     }
@@ -399,7 +409,7 @@ export default function RoomView({room,close}:Props){
         <p>Joining establishes a direct connection and may reveal your network address. Camera and microphone start off.</p>
         <button disabled={!ready} onClick={negotiate}>{owner?'Approve & join':'Accept session'}</button>
       </>}
-      <button className="end" onClick={end}>{permanent?'Unpair device':'End session'}</button>
+      <button className="end" onClick={end}>{permanent&&!owner?'Unpair device':'End session'}</button>
     </aside>
     <article>
       <div className="bar"><strong>{report?'Live device view':'Private sharing'}</strong>

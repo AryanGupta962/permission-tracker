@@ -200,7 +200,7 @@ private fun Dashboard(
                 Column(Modifier.fillMaxWidth().padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Review on this phone", style = type.titleMedium)
-                    Text("Open your own apps before pairing. No messages or call records are imported. Opening another app ends active sharing.",
+                    Text("Opening another app keeps Android sharing active. Use Live dashboard below to stop sharing.",
                         style = type.bodySmall)
                     listOf(Action.Messages, Action.Calls).forEach { action ->
                         OutlinedButton({ launch(action) }, Modifier.fillMaxWidth()) { Text(action.label) }
