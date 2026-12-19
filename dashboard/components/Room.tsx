@@ -15,7 +15,7 @@ type Tab='permissions'|RecordKind|'mic'|'camera'
 type CapturedPhoto={id:string;facing:'front'|'back';time:number;url:string}
 type Item={text:string;kind:string;until:number}
 type Kind='audio'|'video'
-type Props={room:Room;close:()=>void}
+type Props={room:Room;close:(unpair:boolean)=>void}
 const kinds=['Selected SMS','Call entry','Location']
 
 function formatDuration(sec:number){
@@ -119,6 +119,7 @@ export default function RoomView({room,close}:Props){
   const [remote,setRemote]=useState<MediaStream|null>(null)
   const [busy,setBusy]=useState(false)
   const [copied,setCopied]=useState(false)
+  const [confirmUnpair,setConfirmUnpair]=useState(false)
   const pc=useRef<RTCPeerConnection|null>(null)
   const data=useRef<RTCDataChannel|null>(null)
   const tracks=useRef(new Map<Kind,MediaStreamTrack>())
@@ -198,11 +199,13 @@ export default function RoomView({room,close}:Props){
     data.current?.close()
     pc.current?.close()
   }
-  function end(){
+  function finish(unpair:boolean){
     if(closed.current)return
     release()
-    endRef.current()
+    endRef.current(unpair)
   }
+  // A transport failure ends the connection without removing a permanent pairing.
+  function end(){finish(false)}
   function alive(){return !closed.current&&(permanent||Date.now()<room.expiry)&&((permanent&&!owner)||!document.hidden)}
   function attach(channel:RTCDataChannel){
     data.current=channel
@@ -266,6 +269,7 @@ export default function RoomView({room,close}:Props){
   }
 
   useEffect(()=>{
+    setConfirmUnpair(false)
     closed.current=false
     let disposed=false
     let disconnect=()=>{}
@@ -315,7 +319,7 @@ export default function RoomView({room,close}:Props){
             // An explicit disconnect revokes the pairing, even for permanent rooms.
             clearFeeds()
             setReport(null)
-            end()
+            finish(true)
           }
         }catch{}
       })
@@ -617,7 +621,14 @@ export default function RoomView({room,close}:Props){
         <p>Joining establishes a direct connection and may reveal your network address. Camera and microphone start off.</p>
         <button disabled={!ready} onClick={negotiate}>{owner?'Approve & join':'Accept session'}</button>
       </>}
-      <button className="end" onClick={end}>{permanent&&!owner?'Unpair device':'End session'}</button>
+      {permanent&&!owner&&confirmUnpair?<div className="confirm-box">
+        <p>Remove this device from the dashboard? Phone sync continues until disconnected on the phone.</p>
+        <button className="end" onClick={()=>{setConfirmUnpair(false);finish(true)}}>Confirm unpair</button>
+        <button className="light" onClick={()=>setConfirmUnpair(false)}>Cancel</button>
+      </div>:<button className="end" onClick={()=>{
+        if(permanent&&!owner)setConfirmUnpair(true)
+        else finish(true)
+      }}>{permanent&&!owner?'Unpair device':'End session'}</button>}
     </aside>
     <article>
       <div className="bar"><strong>{report?'Live device view':'Private sharing'}</strong>

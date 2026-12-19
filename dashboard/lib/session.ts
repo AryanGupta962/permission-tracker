@@ -29,35 +29,50 @@ export async function joinRoom(fragment:string):Promise<Room>{
   return {...room,token,aes:await key(new Uint8Array(decode(secret)))}
 }
 
-type StoredRoom={
+export type StoredRoom={
   id:string;expiry:number;token:string;proof?:string;viewer:string;
   link:string;iceServers:RTCIceServer[];cluster:string;key:string
 }
 const STORAGE_PREFIX='perm_tester_devices_'
-export function savePermanentRooms(uid:string,rooms:Room[]){
-  try{
-    const list:StoredRoom[]=rooms.filter(r=>r.permanent&&r.link).map(r=>({
-      id:r.id,expiry:r.expiry,token:r.token,proof:r.proof,viewer:r.viewer,
-      link:r.link!,iceServers:r.iceServers,cluster:r.cluster,key:r.key
-    }))
-    localStorage.setItem(STORAGE_PREFIX+uid,JSON.stringify(list))
-  }catch{}
+function storedRooms(uid:string):StoredRoom[]|null{
+  const raw=localStorage.getItem(STORAGE_PREFIX+uid)
+  if(raw===null)return null
+  const list=JSON.parse(raw)
+  if(!Array.isArray(list))throw Error('Invalid device list.')
+  return list
 }
-export async function loadPermanentRooms(uid:string):Promise<Room[]>{
-  try{
-    const raw=localStorage.getItem(STORAGE_PREFIX+uid)
-    if(!raw)return []
-    const parsed=JSON.parse(raw) as StoredRoom[]
-    if(!Array.isArray(parsed))return []
-    const out:Room[]=[]
-    for(const item of parsed){
-      const hash=item.link?.split('#')[1]
-      const match=/^([a-f0-9]{32}\.\d{13}\.[a-f0-9]{64})\.([\w-]{43})$/.exec(hash||'')
-      if(!match)continue
-      out.push({...item,permanent:true,aes:await key(new Uint8Array(decode(match[2])))})
-    }
-    return out
-  }catch{return []}
+export function roomRecord(uid:string,room:Room):StoredRoom{
+  const {id,expiry,token,proof,viewer,link,iceServers,cluster,key}=room
+  if(!room.permanent||!link||viewer!==uid)throw Error('Invalid pairing.')
+  return {id,expiry,token,proof,viewer,link,iceServers,cluster,key}
+}
+// Change only the selected pairing when other tabs also have this list open.
+export function savePermanentRoom(uid:string,room:Room){
+  const others=(storedRooms(uid)??[]).filter(item=>item?.id!==room.id)
+  localStorage.setItem(STORAGE_PREFIX+uid,JSON.stringify([roomRecord(uid,room),...others]))
+}
+export function clearMigratedRooms(uid:string,ids:string[]){
+  const saved=storedRooms(uid)
+  if(saved)localStorage.setItem(STORAGE_PREFIX+uid,JSON.stringify(saved.filter(item=>!ids.includes(item?.id))))
+}
+export function removePermanentRoom(uid:string,id:string){
+  const next=(storedRooms(uid)??[]).filter(item=>item?.id!==id)
+  localStorage.setItem(STORAGE_PREFIX+uid,JSON.stringify(next))
+}
+export async function loadPermanentRooms(uid:string):Promise<Room[]|null>{
+  const saved=storedRooms(uid)
+  if(saved===null)return null
+  return restoreRooms(uid,saved)
+}
+export async function restoreRooms(uid:string,saved:StoredRoom[]):Promise<Room[]>{
+  const out:Room[]=[]
+  for(const item of saved){
+    if(item?.viewer!==uid||typeof item.link!=='string'||item.expiry!==9999999999999)continue
+    const match=/^([a-f0-9]{32}\.\d{13}\.[a-f0-9]{64})\.([\w-]{43})$/.exec(item.link.split('#')[1]||'')
+    if(!match||match[1]!==item.token||!item.token.startsWith(item.id+'.'+item.expiry+'.'))continue
+    out.push({...item,permanent:true,aes:await key(new Uint8Array(decode(match[2])))})
+  }
+  return out
 }
 
 // Only encrypted negotiation data crosses the relay. Private items use the peer channel.

@@ -1,0 +1,24 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /deviceVaults/{uid} {
+      function owner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+      function validVault() {
+        let v = request.resource.data;
+        let validV1 = v.keys().hasOnly(['version', 'iv', 'data']) && v.version == 1;
+        let validV2 = v.keys().hasOnly(['version', 'salt', 'iv', 'data'])
+          && v.version == 2 && v.salt is string && v.salt.matches('[A-Za-z0-9_-]{22}');
+        return (validV1 || validV2)
+          && v.iv is string && v.iv.matches('[A-Za-z0-9_-]{16}')
+          && v.data is string && v.data.size() <= 32768
+          && v.data.matches('[A-Za-z0-9_-]{24,}');
+      }
+      allow get: if owner();
+      allow create: if owner() && validVault();
+      allow update: if owner() && validVault() && request.resource.data.iv != resource.data.iv;
+      allow delete: if owner();
+    }
+  }
+}

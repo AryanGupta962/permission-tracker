@@ -2,15 +2,17 @@ import Head from 'next/head'
 import {useRef,useState,useEffect,FormEvent} from 'react'
 import type {User} from 'firebase/auth'
 import RoomView from '../components/Room'
-import {createRoom,joinRoom,loadPermanentRooms,savePermanentRooms,Room} from '../lib/session'
+import {joinRoom,Room} from '../lib/session'
+import Devices from '../components/Devices'
+import {clearPasswordKey,preparePasswordVaultKey,setPendingUnlock} from '../lib/vaultKey'
 
 async function authClient(){
   const {getApps,initializeApp}=await import('firebase/app')
-  const {getAuth,initializeAuth,inMemoryPersistence}=await import('firebase/auth')
+  const {getAuth,initializeAuth,browserLocalPersistence}=await import('firebase/auth')
   if(getApps().length)return getAuth(getApps()[0])
   const apiKey=process.env.NEXT_PUBLIC_FIREBASE_API_KEY,projectId=process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID
   if(!apiKey||!projectId)throw Error('Firebase Auth is not configured.')
-  return initializeAuth(initializeApp({apiKey,projectId}),{persistence:inMemoryPersistence})
+  return initializeAuth(initializeApp({apiKey,projectId}),{persistence:browserLocalPersistence})
 }
 
 export default function Home(){
@@ -20,41 +22,47 @@ export default function Home(){
   const [error,setError]=useState('')
   const [busy,setBusy]=useState(false)
   const [showPassword,setShowPassword]=useState(false)
-  const initialized=useRef(false)
+  const invitation=useRef<Promise<Room>|null>(null)
   const generation=useRef(0)
   useEffect(()=>{
-    const reset=()=>{generation.current++;setRooms([]);setUser(null)}
-    window.addEventListener('pagehide',reset)
-    const cleanup=()=>window.removeEventListener('pagehide',reset)
-    if(initialized.current)return cleanup
-    initialized.current=true
-    const hash=location.hash
-    if(hash){
-      history.replaceState(null,'',location.pathname)
-      setMode('owner')
-      const current=generation.current
-      joinRoom(hash).then(room=>{if(generation.current===current)setRooms([room])})
-        .catch(()=>setError('Invitation invalid or expired. Ask for a new one.'))
-    }else setMode('viewer')
-    return cleanup
-  },[])
-  async function add(viewer:User){
-    if(busy||rooms.length>=5)return
-    const current=generation.current
-    setBusy(true);setError('')
-    try{
-      const room=await createRoom(await viewer.getIdToken(),true)
-      if(current===generation.current){
-        setUser(viewer)
-        setRooms(list=>{
-          const next=[room,...list]
-          savePermanentRooms(viewer.uid,next)
-          return next
-        })
+    let disposed=false
+    let unsubscribe:()=>void=()=>{}
+    if(location.hash||invitation.current){
+      if(!invitation.current){
+        const hash=location.hash
+        history.replaceState(null,'',location.pathname)
+        invitation.current=joinRoom(hash)
       }
-    }catch(e){setError(e instanceof Error?e.message:'Session unavailable.')}
-    finally{setBusy(false)}
-  }
+      setMode('owner')
+      invitation.current.then(room=>{if(!disposed)setRooms([room])})
+        .catch(()=>{if(!disposed)setError('Invitation invalid or expired. Ask for a new one.')})
+      const end=()=>{disposed=true;setRooms([])}
+      window.addEventListener('pagehide',end)
+      return ()=>{disposed=true;window.removeEventListener('pagehide',end)}
+    }
+
+    async function watchViewer(){
+      const auth=await authClient()
+      if(disposed)return
+      unsubscribe=auth.onAuthStateChanged(viewer=>{
+        generation.current++
+        setRooms([]);setUser(viewer);setMode('viewer');setError('')
+        setShowPassword(false);setBusy(false)
+      })
+    }
+    watchViewer().catch(()=>{
+      if(!disposed){setMode('viewer');setError('Cannot restore sign-in. Check Firebase configuration.')}
+    })
+    // Room connections are released on pagehide, including back/forward cache visits.
+    const resume=(event:PageTransitionEvent)=>{if(event.persisted)location.reload()}
+    window.addEventListener('pageshow',resume)
+    return ()=>{
+      disposed=true
+      generation.current++
+      unsubscribe()
+      window.removeEventListener('pageshow',resume)
+    }
+  },[])
   async function login(event:FormEvent<HTMLFormElement>){
     event.preventDefault()
     const current=generation.current
@@ -62,40 +70,47 @@ export default function Home(){
     const values=new FormData(form)
     form.reset()
     setError('');setBusy(true)
+    let finishUnlock!:()=>void
+    setPendingUnlock(new Promise<void>(resolve=>{finishUnlock=resolve}))
     try{
       const {signInWithEmailAndPassword}=await import('firebase/auth')
       const auth=await authClient()
-      const result=await signInWithEmailAndPassword(auth,String(values.get('email')),String(values.get('password')))
-      const saved=await loadPermanentRooms(result.user.uid)
-      if(current!==generation.current)return
-      if(saved.length){
-        setUser(result.user)
-        setRooms(saved)
-      }else{
-        await add(result.user)
+      const cred=await signInWithEmailAndPassword(auth,String(values.get('email')??'').trim(),String(values.get('password')??''))
+      await preparePasswordVaultKey(cred.user.uid,String(values.get('password')??''))
+    }catch{
+      if(current===generation.current){
+        setError('Cannot sign in. Check Firebase configuration and credentials.')
+        setBusy(false)
       }
-    }catch{setError('Cannot sign in. Check Firebase configuration and credentials.')}
-    finally{setBusy(false)}
+    }finally{
+      finishUnlock()
+      setPendingUnlock(null)
+    }
   }
   async function logout(){
-    generation.current++
-    setUser(null);setRooms([]);setError('')
-    await (await authClient()).signOut()
+    if(busy)return
+    setError('');setBusy(true)
+    try{
+      if(user)await clearPasswordKey(user.uid)
+      await (await authClient()).signOut()
+    }
+    catch{setBusy(false);setError('Could not sign out. Please try again.')}
   }
   const owner=mode==='owner'
   return <>
     <Head><title>Permission Tester · Private sessions</title><meta name="referrer" content="no-referrer"/></Head>
     <header><nav><b><span className="mark">✓</span> Permission Tester</b>
-      {user?<button className="light" onClick={logout}>Sign out</button>:<small>PRIVATE SESSIONS</small>}</nav></header>
+      {user?<button className="light" disabled={busy} onClick={logout}>{busy?'Signing out…':'Sign out'}</button>:<small>PRIVATE SESSIONS</small>}</nav></header>
     <main>
       <div className="title">
         <div><h1>{owner?'Your sharing controls':'Device sessions'}</h1>
           <p>{owner?'Keep this tab visible. Hiding it ends the browser session.':
-            'Permanent connections · Paired devices stay connected and sync whenever the phone owner comes online.'}</p>
+            'Cloud-synced permanent connections · Sign in from any device to view your saved devices and live updates.'}</p>
         </div>
-        {user&&<button disabled={busy||rooms.length>=5} onClick={()=>add(user)}>+ Pair phone · {rooms.length}/5</button>}
       </div>
       {error&&<div className="notice" role="alert">{error}</div>}
+      {mode==='loading'&&<p role="status">Loading sessions…</p>}
+      {user&&<Devices key={user.uid} viewer={user}/>}
       {mode==='viewer'&&!user&&<section>
         <aside><small>VIEWER SIGN-IN</small>
           <form onSubmit={login}>
@@ -114,7 +129,7 @@ export default function Home(){
                 </button>
               </div>
             </label>
-            <button disabled={busy}>{busy?'Connecting…':'Sign in & pair →'}</button>
+            <button disabled={busy}>{busy?'Connecting…':'Sign in →'}</button>
           </form>
         </aside>
         <article>
@@ -125,14 +140,9 @@ export default function Home(){
         </article>
       </section>}
       {rooms.map(room=><RoomView key={room.id} room={room} close={()=>{
-        setRooms(list=>{
-          const next=list.filter(entry=>entry.id!==room.id)
-          if(user)savePermanentRooms(user.uid,next)
-          return next
-        })
-        setError(owner?'Browser session ended.':'Device '+room.id.slice(0,8)+' removed from this browser. To stop Android sync, disconnect on the phone.')
+        setRooms([])
+        setError('Browser session ended.')
       }}/>)}
-      {user&&!rooms.length&&<p>No sessions open.</p>}
       <footer>Permission reports can be saved separately. Private shares have no download or history.</footer>
     </main>
   </>

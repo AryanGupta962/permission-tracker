@@ -1,3 +1,8 @@
+.sync{margin-bottom:24px}
+.sync code{display:block;overflow-wrap:anywhere;margin:12px 0;padding:12px;background:#eef6f5}
+.sync summary{cursor:pointer;color:#00695b;font-weight:600}
+.sync .summary button{margin:12px 10px 0 0}
+.sync input{background:#f2f6f6}
 *{box-sizing:border-box}
 body{margin:0;background:#f2f6f6;color:#16373a;font:16px/1.5 system-ui,sans-serif}
 header{background:white;border-bottom:1px solid #dae4e5}
@@ -46,6 +51,9 @@ h3{margin:0 0 8px}
 .summary button{margin:10px 8px 0 0}
 .light{background:#d8eee9;color:#125549}
 .danger,.end{background:#9e3636;color:white}
+.confirm-box{margin-top:18px;padding:12px;border-radius:12px;background:#ffffff14}
+.confirm-box p{margin-top:0;font-size:13px}
+.confirm-box button{margin-top:10px}
 .notice{padding:14px 18px;background:#fff1db;color:#714307;border-radius:12px;margin-bottom:16px}
 .uid,blockquote{overflow-wrap:anywhere}
 blockquote{white-space:pre-wrap;padding:16px;margin:14px 0;border-left:4px solid #418378;background:#f4f8fa}

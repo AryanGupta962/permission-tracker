@@ -1,7 +1,117 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {issue,verify} from './lib/auth.mjs'
+import {loadPermanentRooms,savePermanentRoom,removePermanentRoom,restoreRooms,roomRecord} from './lib/session.ts'
+import {newCode,newSalt,derivePasswordKey,openVault,editVault} from './lib/vault.ts'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decodeImaAdpcm,encode,privateItem} from './lib/packet.mjs'
+
+test('saved devices survive reload and re-login, scoped to the viewer',async t=>{
+  const original=Object.getOwnPropertyDescriptor(globalThis,'localStorage')
+  const storage=new Map()
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+    getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)
+  }})
+  t.after(()=>{
+    if(original)Object.defineProperty(globalThis,'localStorage',original)
+    else delete globalThis.localStorage
+  })
+  const raw=crypto.getRandomValues(new Uint8Array(32))
+  function device(viewer){
+    const room=issue('secret',viewer,Date.now(),{permanent:true})
+    return {...room,viewer,link:'https://example.test/#'+room.token+'.'+encode(raw),
+      iceServers:[],key:'test',cluster:'test'}
+  }
+  const first=device('alice'),second=device('alice'),other=device('bob')
+  assert.equal(await loadPermanentRooms('alice'),null)
+  savePermanentRoom('alice',first)
+  savePermanentRoom('alice',second)
+  savePermanentRoom('bob',other)
+  const ids=async uid=>(await loadPermanentRooms(uid)).map(room=>room.id)
+  assert.deepEqual(await ids('alice'),[second.id,first.id])
+  assert.deepEqual(await ids('bob'),[other.id])
+  assert.deepEqual(await ids('alice'),[second.id,first.id])
+  const [restored]=await loadPermanentRooms('alice')
+  const aes=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt'])
+  const params={name:'AES-GCM',iv:crypto.getRandomValues(new Uint8Array(12))}
+  const data=await crypto.subtle.encrypt(params,aes,new Uint8Array([42]))
+  assert.deepEqual(new Uint8Array(await crypto.subtle.decrypt(params,restored.aes,data)),new Uint8Array([42]))
+  removePermanentRoom('alice',first.id)
+  assert.deepEqual(await ids('alice'),[second.id])
+  removePermanentRoom('alice',second.id)
+  assert.deepEqual(await loadPermanentRooms('alice'),[])
+  assert.deepEqual(await ids('bob'),[other.id])
+
+  storage.set('perm_tester_devices_alice',JSON.stringify([null,other,first]))
+  assert.deepEqual(await ids('alice'),[first.id])
+  storage.set('perm_tester_devices_alice','{')
+  await assert.rejects(loadPermanentRooms('alice'))
+  assert.throws(()=>savePermanentRoom('alice',second))
+  assert.equal(storage.get('perm_tester_devices_alice'),'{')
+})
+
+test('encrypted account sync restores pairings on a new browser and preserves unpair',async()=>{
+  const uid='alice',code=newCode()
+  function record(){
+    const session=issue('secret',uid,Date.now(),{permanent:true})
+    return roomRecord(uid,{...session,viewer:uid,link:'https://example.test/#'+session.token+'.'+newCode(),
+      iceServers:[],cluster:'test',key:'test',report:'not for sync'})
+  }
+  const one=record(),two=record()
+  const first=await editVault(uid,code,null,{create:[one]})
+  assert.deepEqual(Object.keys(first).sort(),['data','iv','version'])
+  for(const value of [code,one.id,one.token,one.proof,one.link.split('#')[1].split('.').at(-1)])
+    assert.equal(JSON.stringify(first).includes(value),false)
+  const records=await openVault(uid,code,first)
+  assert.equal(records[0].report,undefined)
+  const [restored]=await restoreRooms(uid,records)
+  assert.equal(restored.link,one.link)
+  assert.equal(restored.aes.extractable,false)
+  await assert.rejects(openVault('bob',code,first))
+  await assert.rejects(openVault(uid,newCode(),first))
+  await assert.rejects(openVault(uid,code,{...first,iv:encode(new Uint8Array(12))}))
+  await assert.rejects(editVault(uid,code,first,{create:[]}))
+  await assert.rejects(editVault(uid,code,first,{add:Array.from({length:5},record)}))
+  const next=await editVault(uid,code,first,{add:[one,two]})
+  assert.notEqual(first.iv,next.iv)
+  assert.deepEqual(await openVault(uid,code,next),[two,one])
+  const empty=await editVault(uid,code,next,{remove:[one.id,two.id]})
+  assert.deepEqual(await openVault(uid,code,empty),[])
+})
+
+test('password-derived v2 cloud vault unlocks from any device with the same password',async()=>{
+  const uid='alice',password='correct-horse-battery-staple',salt=newSalt()
+  const keyObj={version:2,salt,key:await derivePasswordKey(password,salt)}
+  function record(){
+    const session=issue('secret',uid,Date.now(),{permanent:true})
+    return roomRecord(uid,{...session,viewer:uid,link:'https://example.test/#'+session.token+'.'+newCode(),
+      iceServers:[],cluster:'test',key:'test',report:'not for sync'})
+  }
+  const one=record(),two=record()
+  const first=await editVault(uid,keyObj,null,{create:[one]})
+  assert.deepEqual(Object.keys(first).sort(),['data','iv','salt','version'])
+  assert.equal(first.version,2)
+  assert.equal(first.salt,salt)
+  for(const value of [password,one.id,one.token,one.proof,one.link.split('#')[1].split('.').at(-1)])
+    assert.equal(JSON.stringify(first).includes(value),false)
+  // Second browser derives key from password + stored salt
+  const secondKey={version:2,salt:first.salt,key:await derivePasswordKey(password,first.salt)}
+  const records=await openVault(uid,secondKey,first)
+  assert.equal(records.length,1)
+  assert.equal(records[0].id,one.id)
+  assert.equal(records[0].report,undefined)
+  const wrongKey={version:2,salt:first.salt,key:await derivePasswordKey('wrong-password',first.salt)}
+  await assert.rejects(openVault(uid,wrongKey,first))
+  await assert.rejects(openVault('bob',secondKey,first))
+  const otherSalt=newSalt()
+  const wrongSaltKey={version:2,salt:otherSalt,key:await derivePasswordKey(password,otherSalt)}
+  await assert.rejects(openVault(uid,wrongSaltKey,first))
+  const next=await editVault(uid,secondKey,first,{add:[two]})
+  assert.notEqual(first.iv,next.iv)
+  assert.deepEqual((await openVault(uid,keyObj,next)).map(r=>r.id),[two.id,one.id])
+  const afterRemove=await editVault(uid,keyObj,next,{remove:[one.id]})
+  assert.deepEqual((await openVault(uid,secondKey,afterRemove)).map(r=>r.id),[two.id])
+})
+
 test('session expires and cannot be forged',()=>{
   const {id,token,expiry}=issue('secret','user1')
   process.env.VIEWER_UIDS='user1'

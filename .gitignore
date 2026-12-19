@@ -10,3 +10,5 @@ node_modules/
 .next/
 .env*
 !.env.example
+firestore-debug.log
+firebase-debug.log
