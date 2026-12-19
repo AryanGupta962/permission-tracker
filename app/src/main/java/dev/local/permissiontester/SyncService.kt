@@ -1,5 +1,6 @@
 package dev.local.permissiontester
 
+import android.Manifest.permission.ACCESS_COARSE_LOCATION
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.AlarmManager
 import android.app.Notification
@@ -18,6 +19,7 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -36,6 +39,7 @@ class SyncService : Service() {
     private var syncJob: Job? = null
     private var micJob: Job? = null
     private var micSessionToken: String? = null
+    private var micWakeLock: PowerManager.WakeLock? = null
     private val wakeSignal = Channel<Boolean>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -65,7 +69,7 @@ class SyncService : Service() {
                     stopSelfAndCleanup()
                     return START_NOT_STICKY
                 }
-                ensureForeground(saved.pairing.host, saved.prefs.mic)
+                ensureForeground(saved.pairing.host, saved.prefs.mic, saved.prefs.location)
                 ensureLoopRunning()
                 wakeSignal.trySend(true)
                 return START_STICKY
@@ -76,7 +80,7 @@ class SyncService : Service() {
                     stopSelfAndCleanup()
                     return START_NOT_STICKY
                 }
-                ensureForeground(saved.pairing.host, saved.prefs.mic)
+                ensureForeground(saved.pairing.host, saved.prefs.mic, saved.prefs.location)
                 registerConnectivity()
                 SyncJobService.schedule(this)
                 ensureLoopRunning()
@@ -114,7 +118,7 @@ class SyncService : Service() {
         stopSelf()
     }
 
-    private fun ensureForeground(host: String, includeMic: Boolean = false) {
+    private fun ensureForeground(host: String, includeMic: Boolean = false, includeLocation: Boolean = false) {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -149,8 +153,28 @@ class SyncService : Service() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val micGranted = checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-            val fgsType = if (includeMic && micGranted) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            val locGranted = checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (includeMic && micGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            if (includeLocation && locGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            try {
+                startForeground(NOTIF_ID, notification, fgsType)
+            } catch (_: SecurityException) {
+                val fallbackType = if (includeLocation && locGranted) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                }
+                try {
+                    startForeground(NOTIF_ID, notification, fallbackType)
+                } catch (_: SecurityException) {
+                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val locGranted = checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (includeLocation && locGranted) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             }
@@ -159,8 +183,6 @@ class SyncService : Service() {
             } catch (_: SecurityException) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIF_ID, notification)
         }
@@ -215,36 +237,59 @@ class SyncService : Service() {
         if (micJob?.isActive == true && micSessionToken == saved.pairing.token) return
         stopMicStreaming()
         micSessionToken = saved.pairing.token
+        val pm = getSystemService(PowerManager::class.java)
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PermissionTester::MicStream")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire() }
+        }
+        micWakeLock = wl
         micJob = scope.launch(Dispatchers.IO) {
             val keyBytes = decodeKey(saved.pairing)
-            while (true) {
-                val current = PairingStore.load(this@SyncService)
-                if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
-                    break
-                }
-                MicCapture.stream(
-                    context = this@SyncService,
-                    shouldContinue = {
-                        val latest = PairingStore.load(this@SyncService)
-                        latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.mic && isOnline()
-                    },
-                    onChunk = { samples, count ->
-                        val packet = packAudioPacket(samples, count, AUDIO_SAMPLE_RATE, keyBytes, ::encode)
-                        val code = try {
-                            sendAudioPacket(saved.pairing, packet)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            0
-                        }
-                        if (code == 401 || code == 403) {
-                            PairingStore.clear(this@SyncService)
-                            withContext(Dispatchers.Main) { stopSelfAndCleanup() }
-                            throw CancellationException("Session rejected")
-                        }
+            val audioQueue = Channel<ShortArray>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val senderJob = launch(Dispatchers.IO) {
+                for (samples in audioQueue) {
+                    val current = PairingStore.load(this@SyncService)
+                    if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
+                        continue
                     }
-                )
-                delay(2_000L)
+                    val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, keyBytes, ::encode)
+                    val code = try {
+                        sendAudioPacket(saved.pairing, packet)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        0
+                    }
+                    if (code == 401 || code == 403) {
+                        PairingStore.clear(this@SyncService)
+                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                        throw CancellationException("Session rejected")
+                    }
+                }
+            }
+            try {
+                while (true) {
+                    val current = PairingStore.load(this@SyncService)
+                    if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
+                        break
+                    }
+                    MicCapture.stream(
+                        context = this@SyncService,
+                        shouldContinue = {
+                            val latest = PairingStore.load(this@SyncService)
+                            latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.mic && isOnline()
+                        },
+                        onChunk = { samples, count ->
+                            audioQueue.trySend(samples.copyOf(count))
+                        }
+                    )
+                    delay(2_000L)
+                }
+            } finally {
+                audioQueue.close()
+                senderJob.cancel()
+                runCatching { if (wl?.isHeld == true) wl.release() }
+                if (micWakeLock === wl) micWakeLock = null
             }
         }
     }
@@ -253,6 +298,10 @@ class SyncService : Service() {
         micJob?.cancel()
         micJob = null
         micSessionToken = null
+        runCatching {
+            if (micWakeLock?.isHeld == true) micWakeLock?.release()
+        }
+        micWakeLock = null
     }
 
     private fun ensureLoopRunning() {
