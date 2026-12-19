@@ -32,7 +32,7 @@ export function verify(token,secret,now=Date.now()){
 }
 export function guard(req,res){
   res.setHeader('Cache-Control','private, no-store, max-age=0')
-  if(req.method!=='POST'||req.headers['content-type']?.split(';')[0]!=='application/json'){
+  if(req.method!=='POST'||req.headers['content-type']?.split(';')[0]?.trim().toLowerCase()!=='application/json'){
     res.status(400).end()
     return false
   }
@@ -59,7 +59,7 @@ export async function viewer(idToken){
     const claims=JSON.parse(Buffer.from(idToken.split('.')[1],'base64url').toString())
     if(!user||user.disabled||!accounts().includes(user.localId)||claims.sub!==user.localId||
       claims.aud!==env.NEXT_PUBLIC_FIREBASE_PROJECT_ID||claims.iss!=='https://securetoken.google.com/'+claims.aud||
-      !(claims.exp>Date.now()/1000)||claims.auth_time<Number(user.validSince||0))return null
+      !(claims.exp>Date.now()/1000)||(user.validSince&&(typeof claims.auth_time!=='number'||claims.auth_time<Number(user.validSince))))return null
     return user.localId
   }catch{return null}
 }

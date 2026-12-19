@@ -47,8 +47,7 @@ internal fun encode(data: ByteArray) =
 
 internal fun decodeKey(pair: Pairing): ByteArray = Base64.decode(pair.key, Base64.URL_SAFE)
 
-// The owner explicitly checks the viewer before any device details are sent.
-private fun viewerFor(pair: Pairing): String {
+private fun fetchSessionInfo(pair: Pairing): JSONObject {
     val conn = URL("https://${pair.host}/api/session").openConnection() as HttpsURLConnection
     return try {
         conn.instanceFollowRedirects = false
@@ -69,30 +68,21 @@ private fun viewerFor(pair: Pairing): String {
                 }
             }
         }
-        JSONObject(body).getString("viewer").also { require(it.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) }
+        JSONObject(body)
     } finally { conn.disconnect() }
 }
 
+// The owner explicitly checks the viewer before any device details are sent.
+private fun viewerFor(pair: Pairing): String =
+    fetchSessionInfo(pair).getString("viewer").also { require(it.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) }
+
 internal fun relayConfigFor(pair: Pairing): RelayConfig {
-    val conn = URL("https://${pair.host}/api/session").openConnection() as HttpsURLConnection
-    return try {
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 5000
-        conn.readTimeout = 5000
-        conn.useCaches = false
-        conn.doOutput = true
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Authorization", "Bearer ${pair.token}")
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.outputStream.use { it.write(JSONObject().put("join", true).toString().toByteArray()) }
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        val obj = JSONObject(body)
-        RelayConfig(
-            id = obj.getString("id"),
-            key = obj.getString("key"),
-            cluster = obj.getString("cluster")
-        )
-    } finally { conn.disconnect() }
+    val obj = fetchSessionInfo(pair)
+    return RelayConfig(
+        id = obj.getString("id"),
+        key = obj.getString("key"),
+        cluster = obj.getString("cluster")
+    )
 }
 
 private fun postPacket(pair: Pairing, iv: String, data: String, event: String? = null): Int {
@@ -351,7 +341,7 @@ fun LivePanel(
                         )
                         if (cameraGranted) {
                             Text(
-                                "Camera (${if (cameraGranted) "Granted" else "Denied"}) streams live via the browser WebRTC session below.",
+                                "Camera (Granted) streams live via the browser WebRTC session below.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

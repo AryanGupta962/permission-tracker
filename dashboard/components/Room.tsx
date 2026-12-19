@@ -132,6 +132,8 @@ export default function RoomView({room,close}:Props){
   })
   const batches=useRef(new Map<string,{total:number;time:number;chunks:(unknown[]|undefined)[]}>())
   const photoBatches=useRef(new Map<string,{facing:'front'|'back';time:number;total:number;chunks:(Uint8Array|undefined)[]}>())
+  const captureTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
+  const photoUrls=useRef(new Set<string>())
   const endRef=useRef(close)
   endRef.current=close
 
@@ -172,6 +174,9 @@ export default function RoomView({room,close}:Props){
 
   function release(){
     closed.current=true
+    if(captureTimer.current){clearTimeout(captureTimer.current);captureTimer.current=null}
+    photoUrls.current.forEach(url=>URL.revokeObjectURL(url))
+    photoUrls.current.clear()
     batches.current.clear()
     photoBatches.current.clear()
     tracks.current.forEach(track=>track.stop())
@@ -401,7 +406,18 @@ export default function RoomView({room,close}:Props){
             let offset=0
             for(const p of parts){joined.set(p,offset);offset+=p.length}
             const url=URL.createObjectURL(new Blob([joined],{type:'image/jpeg'}))
-            setCapturedPhotos(prev=>[{id:chunk.id,facing:entry!.facing,time:entry!.time,url},...prev].slice(0,20))
+            photoUrls.current.add(url)
+            setCapturedPhotos(prev=>{
+              const next=[{id:chunk.id,facing:entry!.facing,time:entry!.time,url},...prev]
+              if(next.length>20){
+                for(const old of next.slice(20)){
+                  photoUrls.current.delete(old.url)
+                  URL.revokeObjectURL(old.url)
+                }
+              }
+              return next.slice(0,20)
+            })
+            if(captureTimer.current){clearTimeout(captureTimer.current);captureTimer.current=null}
             setCapturing('')
           }
         }catch{}
@@ -493,7 +509,11 @@ export default function RoomView({room,close}:Props){
     setCapturing(facing)
     try{
       await sendCapture(room,facing)
-      setTimeout(()=>setCapturing(prev=>prev===facing?'':prev),15000)
+      if(captureTimer.current)clearTimeout(captureTimer.current)
+      captureTimer.current=setTimeout(()=>{
+        captureTimer.current=null
+        setCapturing(prev=>prev===facing?'':prev)
+      },15000)
     }catch{
       setCapturing('')
       setStatus('Failed to send camera capture command.')

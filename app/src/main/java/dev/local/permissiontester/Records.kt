@@ -728,16 +728,23 @@ internal fun packRecordPackets(
     val chunks = mutableListOf<List<String>>()
     var start = 0
     while (start < itemJsonList.size) {
-        var end = start + 1
-        while (end < itemJsonList.size) {
-            val candidate = itemJsonList.subList(start, end + 1)
+        var low = start + 1
+        var high = itemJsonList.size
+        var best = start + 1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val candidate = itemJsonList.subList(start, mid)
             val probeJson = buildRecordBatchJson(kind, batchId, chunks.size, 99, now, candidate)
             val probePacket = encryptGzippedJson(probeJson, aesKey, encodeBase64Url)
-            if (probePacket.data.length > maxDataChars) break
-            end++
+            if (probePacket.data.length <= maxDataChars) {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
         }
-        chunks += itemJsonList.subList(start, end)
-        start = end
+        chunks += itemJsonList.subList(start, best)
+        start = best
     }
 
     val total = chunks.size

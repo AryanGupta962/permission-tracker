@@ -1,7 +1,10 @@
 package dev.local.permissiontester
 
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -43,6 +46,8 @@ class MainActivity : ComponentActivity() {
     private var media: Uri? = null
     private var results by mutableStateOf(emptyList<Result>())
     private var savedReport by mutableStateOf<String?>(null)
+    private var launcherVisible by mutableStateOf(true)
+    private var confirmHide by mutableStateOf(false)
     private val request = registerForActivityResult(RequestPermission()) {
         refresh()
         if (!it) message("Permission unavailable. You can review access in Settings.")
@@ -79,7 +84,40 @@ class MainActivity : ComponentActivity() {
                 primary = Color(0xFF00695B), background = Color(0xFFF3F6F8),
                 surface = Color.White, onSurface = Color(0xFF172F38)
             )) {
-                Dashboard(results, active, file, media, ::launchCheck, ::saveReport)
+                Dashboard(
+                    results,
+                    active,
+                    file,
+                    media,
+                    launcherVisible,
+                    ::launchCheck,
+                    ::saveReport,
+                    onToggleLauncherIcon = {
+                        if (launcherVisible) confirmHide = true
+                        else updateLauncherIcon(true)
+                    }
+                )
+                if (confirmHide) {
+                    AlertDialog(
+                        onDismissRequest = { confirmHide = false },
+                        title = { Text("Hide app icon?") },
+                        text = {
+                            Text(
+                                "This removes the app icon from your launcher. " +
+                                    "Any active connection keeps running in the background and can be reopened by tapping its notification."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton({
+                                confirmHide = false
+                                updateLauncherIcon(false)
+                            }) { Text("Hide app") }
+                        },
+                        dismissButton = {
+                            TextButton({ confirmHide = false }) { Text("Cancel") }
+                        }
+                    )
+                }
                 savedReport?.let { body ->
                     AlertDialog(onDismissRequest = { savedReport = null },
                         title = { Text("Report saved locally") },
@@ -113,6 +151,40 @@ class MainActivity : ComponentActivity() {
 
     private fun refresh() {
         results = collectPermissionResults(this, file, media)
+        launcherVisible = isLauncherIconVisible(this)
+    }
+
+    private fun updateLauncherIcon(visible: Boolean) {
+        setLauncherIconVisible(this, visible)
+        launcherVisible = isLauncherIconVisible(this)
+        message(
+            if (visible) "App icon restored to your launcher."
+            else "App icon hidden from your launcher."
+        )
+    }
+
+    companion object {
+        private const val LAUNCHER_ALIAS = ".LauncherAlias"
+
+        private fun launcherComponent(context: Context) =
+            ComponentName(context.packageName, context.packageName + LAUNCHER_ALIAS)
+
+        fun isLauncherIconVisible(context: Context): Boolean =
+            context.packageManager.getComponentEnabledSetting(launcherComponent(context)) !=
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+
+        fun setLauncherIconVisible(context: Context, visible: Boolean) {
+            val state = if (visible) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            context.packageManager.setComponentEnabledSetting(
+                launcherComponent(context),
+                state,
+                PackageManager.DONT_KILL_APP
+            )
+        }
     }
 
     private fun launchCheck(action: Action) {
@@ -165,8 +237,10 @@ private fun Dashboard(
     active: Boolean,
     fileUri: Uri?,
     mediaUri: Uri?,
+    launcherVisible: Boolean,
     launch: (Action) -> Unit,
-    save: () -> Unit
+    save: () -> Unit,
+    onToggleLauncherIcon: () -> Unit
 ) {
     val type = MaterialTheme.typography
     Scaffold { insets ->
@@ -196,6 +270,9 @@ private fun Dashboard(
                 }
             }
             Button(save, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Save local report") }
+            OutlinedButton(onToggleLauncherIcon, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text(if (launcherVisible) "Hide app" else "Show app icon")
+            }
             Surface(shape = RoundedCornerShape(16.dp)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {

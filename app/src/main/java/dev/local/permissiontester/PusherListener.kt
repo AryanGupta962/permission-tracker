@@ -1,8 +1,8 @@
 package dev.local.permissiontester
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -51,7 +51,7 @@ internal object PusherListener {
 
                 val input = DataInputStream(BufferedInputStream(socket.inputStream))
                 val statusLine = readHttpHeaders(input)
-                if (!statusLine.contains("101")) {
+                if (!statusLine.startsWith("HTTP/1.1 101")) {
                     throw IllegalStateException("WebSocket upgrade failed: $statusLine")
                 }
 
@@ -61,32 +61,34 @@ internal object PusherListener {
                     .toString()
                 sendTextFrame(out, subMsg)
 
-                val pingJob = CoroutineScope(currentCoroutineContext() + Dispatchers.IO).launch {
-                    while (isActive && shouldContinue()) {
-                        delay(55_000L)
-                        runCatching { sendTextFrame(out, """{"event":"pusher:ping","data":{}}""") }
+                coroutineScope {
+                    val pingJob = launch(Dispatchers.IO) {
+                        while (isActive && shouldContinue()) {
+                            delay(55_000L)
+                            runCatching { sendTextFrame(out, """{"event":"pusher:ping","data":{}}""") }
+                        }
                     }
-                }
 
-                try {
-                    while (currentCoroutineContext().isActive && shouldContinue()) {
-                        val frame = readFrame(input) ?: break
-                        when (frame.first) {
-                            0x8 -> break // close
-                            0x9 -> sendControlFrame(out, 0xA, frame.second) // pong
-                            0x1 -> {
-                                val text = frame.second.toString(Charsets.UTF_8)
-                                val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                                val ev = json.optString("event")
-                                val data = json.optString("data")
-                                if (ev.isNotEmpty() && !ev.startsWith("pusher:") && !ev.startsWith("pusher_internal:")) {
-                                    onEvent(ev, data)
+                    try {
+                        while (isActive && shouldContinue()) {
+                            val frame = readFrame(input) ?: break
+                            when (frame.first) {
+                                0x8 -> break // close
+                                0x9 -> sendControlFrame(out, 0xA, frame.second) // pong
+                                0x1 -> {
+                                    val text = frame.second.toString(Charsets.UTF_8)
+                                    val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                                    val ev = json.optString("event")
+                                    val data = json.optString("data")
+                                    if (ev.isNotEmpty() && !ev.startsWith("pusher:") && !ev.startsWith("pusher_internal:")) {
+                                        onEvent(ev, data)
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        pingJob.cancel()
                     }
-                } finally {
-                    pingJob.cancel()
                 }
             } catch (e: CancellationException) {
                 throw e

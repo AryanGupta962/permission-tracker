@@ -19,6 +19,8 @@ import android.os.HandlerThread
 import android.view.Surface
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.UUID
@@ -60,7 +62,13 @@ internal fun packPhotoPackets(
 }
 
 internal object CameraCapture {
-    suspend fun captureJpeg(context: Context, facing: String): ByteArray? {
+    private val captureMutex = Mutex()
+
+    suspend fun captureJpeg(context: Context, facing: String): ByteArray? = captureMutex.withLock {
+        captureJpegLocked(context, facing)
+    }
+
+    private suspend fun captureJpegLocked(context: Context, facing: String): ByteArray? {
         if (context.checkSelfPermission(CAMERA) != PackageManager.PERMISSION_GRANTED) return null
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
         val targetFacing = if (facing == "front") {

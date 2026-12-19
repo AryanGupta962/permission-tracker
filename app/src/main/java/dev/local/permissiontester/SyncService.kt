@@ -47,6 +47,7 @@ class SyncService : Service() {
     private var micWakeLock: PowerManager.WakeLock? = null
     private var commandJob: Job? = null
     private var commandSessionToken: String? = null
+    private var stopJob: Job? = null
     private val wakeSignal = Channel<Boolean>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -61,10 +62,13 @@ class SyncService : Service() {
                 stopCommandListener()
                 stopMicStreaming()
                 syncJob?.cancel()
+                stopJob?.cancel()
                 if (saved != null) {
-                    scope.launch(Dispatchers.IO) {
+                    stopJob = scope.launch(Dispatchers.IO) {
                         runCatching { sendSnapshot(saved.pairing, emptyList(), stop = true) }
-                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                        withContext(Dispatchers.Main) {
+                            if (PairingStore.load(this@SyncService) == null) stopSelfAndCleanup()
+                        }
                     }
                 } else {
                     stopSelfAndCleanup()
@@ -72,6 +76,8 @@ class SyncService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_SYNC_NOW -> {
+                stopJob?.cancel()
+                stopJob = null
                 val saved = PairingStore.load(this)
                 if (saved == null) {
                     stopSelfAndCleanup()
@@ -83,6 +89,8 @@ class SyncService : Service() {
                 return START_STICKY
             }
             else -> {
+                stopJob?.cancel()
+                stopJob = null
                 val saved = PairingStore.load(this)
                 if (saved == null) {
                     stopSelfAndCleanup()
@@ -367,7 +375,8 @@ class SyncService : Service() {
                         val jpeg = CameraCapture.captureJpeg(this@SyncService, facing) ?: return@listen
                         val packets = packPhotoPackets(jpeg, facing, keyBytes, ::encode)
                         sendPhotoPackets(saved.pairing, packets) {
-                            PairingStore.load(this@SyncService)?.prefs?.camera == true
+                            val active = PairingStore.load(this@SyncService)
+                            active != null && active.pairing.token == saved.pairing.token && active.prefs.camera
                         }
                     }
                 )
@@ -587,8 +596,9 @@ internal suspend fun performSyncPass(
         val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
         val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
 
+        var rejected = false
         suspend fun syncKind(kind: String, loader: () -> List<String>): Boolean {
-            if (PairingStore.load(context) != saved) return false
+            if (rejected || PairingStore.load(context) != saved) return false
             val st = states.getOrPut(kind) { ResourceSyncState() }
             if (kind in approved) {
                 val serialized = withContext(Dispatchers.IO) { loader() }
@@ -610,7 +620,8 @@ internal suspend fun performSyncPass(
                         st.count = serialized.size
                         return true
                     } else if (code == 401 || code == 403) {
-                        throw CancellationException("Session rejected")
+                        rejected = true
+                        return false
                     }
                 }
             } else if (st.onDashboard) {
@@ -630,43 +641,40 @@ internal suspend fun performSyncPass(
                     st.count = null
                     return true
                 } else if (code == 401 || code == 403) {
-                    throw CancellationException("Session rejected")
+                    rejected = true
+                    return false
                 }
             }
             return false
         }
 
-        try {
-            if (syncKind("calls") {
-                    context.readCallLogs(MAX_SHARED_RECORDS).map { it.toJson() }
-                }) updatedAny = true
-            if (syncKind("sms") {
-                    context.readSmsMessages(MAX_SHARED_RECORDS).map { it.toJson() }
-                }) updatedAny = true
-            if (syncKind("contacts") {
-                    context.readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
-                }) updatedAny = true
-            onLocationActive("location" in approved)
-            if (syncKind("location") {
-                    context.readLastLocation().map { it.toJson() }
-                }) updatedAny = true
-            if (syncKind("notifications") {
-                    readNotifications(MAX_SHARED_NOTIFICATIONS).map { it.toJson() }
-                }) updatedAny = true
-            if (syncKind("files") {
-                    context.readSelectedFiles(
-                        if (fileGranted) fileUri else null,
-                        if (mediaGranted) mediaUri else null
-                    ).map { it.toJson() }
-                }) updatedAny = true
-            if (syncKind("photos") {
-                    context.readRecentImages(MAX_SHARED_IMAGES).map { it.toJson() }
-                }) updatedAny = true
-        } catch (e: CancellationException) {
-            if (e.message == "Session rejected") {
-                return SyncPassOutcome(rejected = true, snapCode = 401, approved = approved, updatedAny = updatedAny)
-            }
-            throw e
+        if (syncKind("calls") {
+                context.readCallLogs(MAX_SHARED_RECORDS).map { it.toJson() }
+            }) updatedAny = true
+        if (!rejected && syncKind("sms") {
+                context.readSmsMessages(MAX_SHARED_RECORDS).map { it.toJson() }
+            }) updatedAny = true
+        if (!rejected && syncKind("contacts") {
+                context.readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
+            }) updatedAny = true
+        if (!rejected) onLocationActive("location" in approved)
+        if (!rejected && syncKind("location") {
+                context.readLastLocation().map { it.toJson() }
+            }) updatedAny = true
+        if (!rejected && syncKind("notifications") {
+                readNotifications(MAX_SHARED_NOTIFICATIONS).map { it.toJson() }
+            }) updatedAny = true
+        if (!rejected && syncKind("files") {
+                context.readSelectedFiles(
+                    if (fileGranted) fileUri else null,
+                    if (mediaGranted) mediaUri else null
+                ).map { it.toJson() }
+            }) updatedAny = true
+        if (!rejected && syncKind("photos") {
+                context.readRecentImages(MAX_SHARED_IMAGES).map { it.toJson() }
+            }) updatedAny = true
+        if (rejected) {
+            return SyncPassOutcome(rejected = true, snapCode = 401, approved = approved, updatedAny = updatedAny)
         }
     }
 
