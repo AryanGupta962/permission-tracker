@@ -104,6 +104,9 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
     )
 }
 
+internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
+    postPacket(pair, packet.iv, packet.data, "audio")
+
 internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
     var lastCode = 204
     for ((index, packet) in packets.withIndex()) {
@@ -179,7 +182,7 @@ fun LivePanel(
     var choices by remember(input, sharing) {
         mutableStateOf(if (sharing != null) PairingStore.load(context)?.prefs ?: SharePrefs() else SharePrefs())
     }
-    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles) = choices
+    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles, shareMic) = choices
 
     val syncUiState by PairingStore.uiState.collectAsState()
     val syncCounts = syncUiState.counts
@@ -211,7 +214,7 @@ fun LivePanel(
         }
     }
 
-    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles
+    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles || shareMic
 
     Surface(shape = MaterialTheme.shapes.large) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -279,9 +282,16 @@ fun LivePanel(
                             checked = shareFiles, enabled = filesGranted || shareFiles,
                             onCheckedChange = { setChoices(choices.copy(files = it)) }
                         )
-                        if (cameraGranted || micGranted) {
+                        ApprovalToggleRow(
+                            title = "Microphone (background audio)",
+                            subtitle = if (micGranted) "Granted • streams encrypted audio when online & idle"
+                                else "Grant Microphone permission below",
+                            checked = shareMic, enabled = micGranted || shareMic,
+                            onCheckedChange = { setChoices(choices.copy(mic = it)) }
+                        )
+                        if (cameraGranted) {
                             Text(
-                                "Camera (${if (cameraGranted) "Granted" else "Denied"}) & Microphone (${if (micGranted) "Granted" else "Denied"}) stream live via the browser WebRTC session below.",
+                                "Camera (${if (cameraGranted) "Granted" else "Denied"}) streams live via the browser WebRTC session below.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -294,7 +304,8 @@ fun LivePanel(
                                 contacts = shareContacts && contactsGranted,
                                 location = shareLocation && locationGranted,
                                 notifications = shareNotifs && notifGranted,
-                                files = shareFiles && filesGranted
+                                files = shareFiles && filesGranted,
+                                mic = shareMic && micGranted
                             )
                             PairingStore.save(
                                 context,
@@ -376,6 +387,13 @@ fun LivePanel(
                         else syncCounts["files"]?.let { "Sharing $it selected item(s)" } ?: if (shareFiles) "Syncing…" else "Off",
                     checked = shareFiles, enabled = filesGranted || shareFiles,
                     onCheckedChange = { setChoices(choices.copy(files = it)) }
+                )
+                ApprovalToggleRow(
+                    title = "Microphone (background audio)",
+                    subtitle = if (!micGranted) "Permission not granted"
+                        else if (shareMic) "Streaming encrypted audio when online" else "Off",
+                    checked = shareMic, enabled = micGranted || shareMic,
+                    onCheckedChange = { setChoices(choices.copy(mic = it)) }
                 )
                 if (anySelected) {
                     OutlinedButton({ SyncService.syncNow(context) }) { Text("Sync selected data now") }

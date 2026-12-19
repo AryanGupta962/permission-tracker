@@ -9,9 +9,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Looper
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.OpenableColumns
@@ -299,6 +302,66 @@ fun Context.readContacts(limit: Int = MAX_SHARED_CONTACTS): List<ContactRecord> 
     }
 }
 
+object LocationTracker {
+    @Volatile
+    var latest: Location? = null
+        private set
+
+    private var registered = false
+    private var listener: LocationListener? = null
+
+    @Synchronized
+    fun start(context: Context, onUpdate: () -> Unit) {
+        if (context.checkSelfPermission(ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            stop(context)
+            return
+        }
+        if (registered) return
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        val locListener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                latest = location
+                onUpdate()
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.GPS_PROVIDER)
+        }.distinct()
+
+        var anyStarted = false
+        for (provider in providers) {
+            try {
+                if (manager.isProviderEnabled(provider)) {
+                    manager.requestLocationUpdates(provider, 5_000L, 0f, locListener, Looper.getMainLooper())
+                    anyStarted = true
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
+            }
+        }
+        if (anyStarted) {
+            listener = locListener
+            registered = true
+        }
+    }
+
+    @Synchronized
+    fun stop(context: Context) {
+        val currentListener = listener ?: return
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        runCatching { manager?.removeUpdates(currentListener) }
+        listener = null
+        registered = false
+    }
+}
+
 fun Context.readLastLocation(): List<LocationRecord> {
     if (checkSelfPermission(ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return emptyList()
     return try {
@@ -306,7 +369,7 @@ fun Context.readLastLocation(): List<LocationRecord> {
         val providers = manager.getProviders(true).ifEmpty {
             listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, LocationManager.GPS_PROVIDER)
         }
-        var best: Location? = null
+        var best: Location? = LocationTracker.latest
         for (provider in providers) {
             val loc = try {
                 manager.getLastKnownLocation(provider)

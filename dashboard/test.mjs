@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {issue,verify} from './lib/auth.mjs'
-import {decrypt,decryptRecords,encode,privateItem} from './lib/packet.mjs'
+import {decrypt,decryptRecords,decryptAudio,decodeImaAdpcm,encode,privateItem} from './lib/packet.mjs'
 test('session expires and cannot be forged',()=>{
   const {id,token,expiry}=issue('secret','user1')
   process.env.VIEWER_UIDS='user1'
@@ -124,4 +124,24 @@ test('one-off items expire and cannot contain arbitrary commands',()=>{
   assert.equal(privateItem({...item,kind:'camera'},1000),null)
   assert.equal(privateItem({...item,text:'a'.repeat(801)},1000),null)
   assert.equal(privateItem({...item,until:999999},1000),null)
+})
+test('decryptAudio and snapshot mic approval work',async()=>{
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+  const snapIv=crypto.getRandomValues(new Uint8Array(12))
+  const snapData=await crypto.subtle.encrypt({name:'AES-GCM',iv:snapIv},key,new TextEncoder().encode(JSON.stringify({
+    checks:{Microphone:'Granted'},device:'Pixel',time:1700000000000,approved:['mic']
+  })))
+  const snap=await decrypt(key,{iv:encode(snapIv),data:encode(new Uint8Array(snapData))})
+  assert.deepEqual(snap.approved,['mic'])
+
+  const adpcm=new Uint8Array([0x00,0x10,0x00,0x00,0x21,0x43])
+  const iv=crypto.getRandomValues(new Uint8Array(12))
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify({
+    t:1700000000500,sr:8000,n:5,data:encode(adpcm)
+  })))
+  const audio=await decryptAudio(key,{iv:encode(iv),data:encode(new Uint8Array(data))})
+  assert.equal(audio.time,1700000000500)
+  assert.equal(audio.sampleRate,8000)
+  assert.equal(audio.samples.length,5)
+  assert.equal(decodeImaAdpcm(new Uint8Array(2)).length,0)
 })

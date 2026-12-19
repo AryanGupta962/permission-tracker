@@ -1,5 +1,6 @@
 package dev.local.permissiontester
 
+import android.Manifest.permission.RECORD_AUDIO
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -32,6 +34,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 class SyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var syncJob: Job? = null
+    private var micJob: Job? = null
+    private var micSessionToken: String? = null
     private val wakeSignal = Channel<Boolean>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -40,9 +44,10 @@ class SyncService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                val saved = PairingStore.load(this)
-                PairingStore.clear(this)
+                val saved = PairingStore.load(this@SyncService)
+                PairingStore.clear(this@SyncService)
                 SyncJobService.cancel(this)
+                stopMicStreaming()
                 syncJob?.cancel()
                 if (saved != null) {
                     scope.launch(Dispatchers.IO) {
@@ -60,7 +65,7 @@ class SyncService : Service() {
                     stopSelfAndCleanup()
                     return START_NOT_STICKY
                 }
-                ensureForeground(saved.pairing.host)
+                ensureForeground(saved.pairing.host, saved.prefs.mic)
                 ensureLoopRunning()
                 wakeSignal.trySend(true)
                 return START_STICKY
@@ -71,7 +76,7 @@ class SyncService : Service() {
                     stopSelfAndCleanup()
                     return START_NOT_STICKY
                 }
-                ensureForeground(saved.pairing.host)
+                ensureForeground(saved.pairing.host, saved.prefs.mic)
                 registerConnectivity()
                 SyncJobService.schedule(this)
                 ensureLoopRunning()
@@ -96,6 +101,8 @@ class SyncService : Service() {
     }
 
     private fun stopSelfAndCleanup() {
+        stopMicStreaming()
+        LocationTracker.stop(this)
         unregisterConnectivity()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -106,7 +113,7 @@ class SyncService : Service() {
         stopSelf()
     }
 
-    private fun ensureForeground(host: String) {
+    private fun ensureForeground(host: String, includeMic: Boolean = false) {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -139,7 +146,19 @@ class SyncService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val micGranted = checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (includeMic && micGranted) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            try {
+                startForeground(NOTIF_ID, notification, fgsType)
+            } catch (_: SecurityException) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIF_ID, notification)
@@ -191,6 +210,50 @@ class SyncService : Service() {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    private fun ensureMicStreaming(saved: SavedConnection) {
+        if (micJob?.isActive == true && micSessionToken == saved.pairing.token) return
+        stopMicStreaming()
+        micSessionToken = saved.pairing.token
+        micJob = scope.launch(Dispatchers.IO) {
+            val keyBytes = decodeKey(saved.pairing)
+            while (true) {
+                val current = PairingStore.load(this@SyncService)
+                if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
+                    break
+                }
+                MicCapture.stream(
+                    context = this@SyncService,
+                    shouldContinue = {
+                        val latest = PairingStore.load(this@SyncService)
+                        latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.mic && isOnline()
+                    },
+                    onChunk = { samples, count ->
+                        val packet = packAudioPacket(samples, count, AUDIO_SAMPLE_RATE, keyBytes, ::encode)
+                        val code = try {
+                            sendAudioPacket(saved.pairing, packet)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            0
+                        }
+                        if (code == 401 || code == 403) {
+                            PairingStore.clear(this@SyncService)
+                            withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                            throw CancellationException("Session rejected")
+                        }
+                    }
+                )
+                delay(2_000L)
+            }
+        }
+    }
+
+    private fun stopMicStreaming() {
+        micJob?.cancel()
+        micJob = null
+        micSessionToken = null
+    }
+
     private fun ensureLoopRunning() {
         if (syncJob?.isActive == true) return
         syncJob = scope.launch {
@@ -213,6 +276,7 @@ class SyncService : Service() {
 
                 if (!isOnline()) {
                     wasOffline = true
+                    stopMicStreaming()
                     PairingStore.updateUiState {
                         it.copy(
                             connected = true,
@@ -318,6 +382,11 @@ class SyncService : Service() {
                         if (syncKind("contacts") {
                                 readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
                             }) updatedAny = true
+                        if ("location" in approved) {
+                            LocationTracker.start(this@SyncService) { wakeSignal.trySend(true) }
+                        } else {
+                            LocationTracker.stop(this@SyncService)
+                        }
                         if (syncKind("location") {
                                 readLastLocation().map { it.toJson() }
                             }) updatedAny = true
@@ -330,6 +399,11 @@ class SyncService : Service() {
                                     if (mediaGranted) mediaUri else null
                                 ).map { it.toJson() }
                             }) updatedAny = true
+                        if ("mic" in approved) {
+                            ensureMicStreaming(saved)
+                        } else {
+                            stopMicStreaming()
+                        }
                         if (forceSync) lastFullRecordSync = System.currentTimeMillis()
                     } catch (e: CancellationException) {
                         if (e.message == "Session rejected") {
@@ -371,6 +445,7 @@ class SyncService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        stopMicStreaming()
         syncJob?.cancel()
         PairingStore.updateUiState {
             it.copy(online = false, status = "Android paused background sync. Open the app to resume.")
@@ -379,6 +454,8 @@ class SyncService : Service() {
     }
 
     override fun onDestroy() {
+        stopMicStreaming()
+        LocationTracker.stop(this)
         unregisterConnectivity()
         scope.cancel()
         super.onDestroy()

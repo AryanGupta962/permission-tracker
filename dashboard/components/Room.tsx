@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {Room, Packet, localDescription,sendSignal,receiveSignal} from '../lib/session'
-import {decrypt,decryptRecords,decode,privateItem} from '../lib/packet.mjs'
+import {decrypt,decryptRecords,decryptAudio,decode,privateItem} from '../lib/packet.mjs'
 
 type Snapshot={device:string;time:number;checks:Record<string,string>;received:number}
 type CallRecord={number:string;name:string;type:string;date:number;duration:number}
@@ -11,7 +11,7 @@ type NotificationRecord={app:string;packageName:string;title:string;text:string;
 type FileRecord={kind:string;name:string;mimeType:string;size:number;previewType:string;preview:string}
 type RecordKind='calls'|'sms'|'contacts'|'location'|'notifications'|'files'
 type RecordFeed<T>={items:T[];time:number}
-type Tab='permissions'|RecordKind
+type Tab='permissions'|RecordKind|'mic'
 type Item={text:string;kind:string;until:number}
 type Kind='audio'|'video'
 type Props={room:Room;close:()=>void}
@@ -100,6 +100,10 @@ export default function RoomView({room,close}:Props){
   const [locations,setLocations]=useState<RecordFeed<LocationRecord>|null>(null)
   const [notifications,setNotifications]=useState<RecordFeed<NotificationRecord>|null>(null)
   const [files,setFiles]=useState<RecordFeed<FileRecord>|null>(null)
+  const [micApproved,setMicApproved]=useState(false)
+  const [micListening,setMicListening]=useState(false)
+  const [micLastAt,setMicLastAt]=useState(0)
+  const [micLevel,setMicLevel]=useState(0)
   const [tab,setTab]=useState<Tab>('permissions')
   const [query,setQuery]=useState('')
   const [item,setItem]=useState<Item|null>(null)
@@ -110,6 +114,11 @@ export default function RoomView({room,close}:Props){
   const pc=useRef<RTCPeerConnection|null>(null)
   const data=useRef<RTCDataChannel|null>(null)
   const tracks=useRef(new Map<Kind,MediaStreamTrack>())
+  const audioCtx=useRef<AudioContext|null>(null)
+  const nextPlayAt=useRef(0)
+  const lastAudioTime=useRef(0)
+  const micListeningRef=useRef(false)
+  micListeningRef.current=micListening
   const closed=useRef(false)
   const last=useRef(0)
   const reportAt=useRef(0)
@@ -145,6 +154,9 @@ export default function RoomView({room,close}:Props){
     setLocations(null)
     setNotifications(null)
     setFiles(null)
+    setMicApproved(false)
+    setMicLastAt(0)
+    setMicLevel(0)
     batches.current.clear()
   }
 
@@ -153,6 +165,9 @@ export default function RoomView({room,close}:Props){
     batches.current.clear()
     tracks.current.forEach(track=>track.stop())
     tracks.current.clear()
+    micListeningRef.current=false
+    audioCtx.current?.close().catch(()=>{})
+    audioCtx.current=null
     data.current?.close()
     pc.current?.close()
   }
@@ -282,6 +297,7 @@ export default function RoomView({room,close}:Props){
           const snap=await decrypt(room.aes,packet)
           if(disposed||!alive()||pc.current||snap.time<=last.current||Math.abs(Date.now()-snap.time)>25000)return
           last.current=snap.time
+          setMicApproved(Boolean(snap.approved?.includes('mic')))
           for(const kind of snap.revoked??[])revokeFeed(kind as RecordKind,snap.time)
           const received=Date.now()
           reportAt.current=received
@@ -313,6 +329,29 @@ export default function RoomView({room,close}:Props){
             batches.current.delete(key)
             lastRecordTime.current[kind]=entry.time
             applyFeed(kind,entry.chunks.flat(),entry.time)
+          }
+        }catch{}
+      })
+      if(!owner)channel.bind('audio',async (packet:Packet)=>{
+        try{
+          const chunk=await decryptAudio(room.aes,packet)
+          if(disposed||!alive()||pc.current||chunk.time<=lastAudioTime.current||Math.abs(Date.now()-chunk.time)>30000)return
+          lastAudioTime.current=chunk.time
+          let sumSq=0
+          for(let i=0;i<chunk.samples.length;i++)sumSq+=chunk.samples[i]*chunk.samples[i]
+          const rms=Math.sqrt(sumSq/Math.max(1,chunk.samples.length))
+          setMicLevel(Math.min(100,Math.round(rms*300)))
+          setMicLastAt(Date.now())
+          const ctx=audioCtx.current
+          if(micListeningRef.current&&ctx&&ctx.state==='running'){
+            const buf=ctx.createBuffer(1,chunk.samples.length,chunk.sampleRate)
+            buf.getChannelData(0).set(chunk.samples)
+            const src=ctx.createBufferSource()
+            src.buffer=buf
+            src.connect(ctx.destination)
+            const startAt=Math.max(ctx.currentTime+0.04,nextPlayAt.current)
+            src.start(startAt)
+            nextPlayAt.current=startAt+buf.duration
           }
         }catch{}
       })
@@ -384,6 +423,21 @@ export default function RoomView({room,close}:Props){
   const filteredContacts=contacts?.items.filter(c=>!q||c.name.toLowerCase().includes(q)||c.numbers.some(n=>n.toLowerCase().includes(q))||c.emails.some(e=>e.toLowerCase().includes(q)))??[]
   const filteredNotifs=notifications?.items.filter(n=>!q||n.app.toLowerCase().includes(q)||n.packageName.toLowerCase().includes(q)||n.title.toLowerCase().includes(q)||n.text.toLowerCase().includes(q))??[]
 
+  async function toggleMicListen(){
+    if(micListening){
+      setMicListening(false)
+      nextPlayAt.current=0
+      return
+    }
+    const Ctx=window.AudioContext||(window as unknown as {webkitAudioContext:typeof AudioContext}).webkitAudioContext
+    if(!Ctx){setStatus('Audio playback is not supported in this browser.');return}
+    const ctx=audioCtx.current??(audioCtx.current=new Ctx())
+    if(ctx.state==='suspended')await ctx.resume()
+    nextPlayAt.current=ctx.currentTime+0.05
+    setMicListening(true)
+  }
+
+  const micActive=micLastAt>0&&now-micLastAt<5000
   const selectTab=(next:Tab)=>{setTab(next);setQuery('')}
   const tabList:{id:Tab;label:string}[]=[
     {id:'permissions',label:'Permissions'},
@@ -392,7 +446,8 @@ export default function RoomView({room,close}:Props){
     {id:'contacts',label:`Contacts${contacts?` (${contacts.items.length})`:''}`},
     {id:'location',label:`Location${locations&&locations.items.length?' ●':''}`},
     {id:'notifications',label:`Notifications${notifications?` (${notifications.items.length})`:''}`},
-    {id:'files',label:`Files & Media${files?` (${files.items.length})`:''}`}
+    {id:'files',label:`Files & Media${files?` (${files.items.length})`:''}`},
+    {id:'mic',label:`Microphone${micActive?' ●':''}`}
   ]
 
   return <section>
@@ -538,6 +593,22 @@ export default function RoomView({room,close}:Props){
           {f.previewType==='image'&&f.preview.startsWith('data:image/')&&<img className="file-thumb" src={f.preview} alt={f.name}/>}
           {f.previewType==='text'&&f.preview&&<blockquote className="file-snippet">{f.preview}</blockquote>}
         </div>))}
+        {tab==='mic'&&(!micApproved&&!micActive?<div className="summary">
+          <h3>Background microphone not shared</h3>
+          <p>Grant Microphone permission on the phone and enable <em>Microphone (background audio)</em> in Live dashboard to listen when the phone is idle.</p>
+        </div>:<div className="summary">
+          <div className="bar-inline">
+            <strong>{micActive?'● Live microphone stream':'○ Waiting for audio chunks…'}</strong>
+            {micLastAt>0&&<small>Last chunk {new Date(micLastAt).toLocaleTimeString()}</small>}
+          </div>
+          <p className="meta">End-to-end encrypted background audio (8 kHz IMA ADPCM). Click below to unmute in your browser.</p>
+          <div style={{height:8,background:'#222',borderRadius:4,overflow:'hidden',margin:'10px 0'}}>
+            <div style={{width:`${micActive?micLevel:0}%`,height:'100%',background:'#22c55e',transition:'width 150ms ease'}}/>
+          </div>
+          <button className={micListening?'danger':'light'} onClick={toggleMicListen}>
+            {micListening?'Mute microphone audio':'Listen live'}
+          </button>
+        </div>)}
       </>:
       !connected?<div className="empty"><div className="phone">✓</div>
         <h2>{owner?'You decide what to share':'Pair one phone'}</h2>

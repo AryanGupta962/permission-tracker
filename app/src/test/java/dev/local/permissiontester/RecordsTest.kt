@@ -78,4 +78,21 @@ class RecordsTest {
         assertTrue(file.contains("\"mimeType\":\"text/plain\""))
         assertTrue(file.contains("\"size\":128"))
     }
+
+    @Test fun packAudioPacketEncodesChunkWithinRelayBudget() {
+        val key = ByteArray(32) { (it + 7).toByte() }
+        val samples = ShortArray(AUDIO_CHUNK_SAMPLES) { i ->
+            ((kotlin.math.sin(i * 0.1) * 8000).toInt()).toShort()
+        }
+        val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, key, encoder, time = 1700000000500L)
+        assertEquals(16, packet.iv.length)
+        assertTrue("Audio packet exceeded 9200 char relay limit: ${packet.data.length}", packet.data.length <= 9200)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decoder(packet.iv)))
+        val json = cipher.doFinal(decoder(packet.data)).toString(Charsets.UTF_8)
+        assertTrue(json.contains("\"sr\":8000"))
+        assertTrue(json.contains("\"n\":8000"))
+        assertTrue(json.contains("\"t\":1700000000500"))
+    }
 }

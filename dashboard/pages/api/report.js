@@ -7,7 +7,7 @@ export default async function handler(req,res){
   const room=verify(bearer(req),env.PUSHER_SECRET)
   if(!room)return res.status(401).end()
   const {iv,data,event='update'}=req.body||{}
-  if(!['update','offer','answer','stop','records'].includes(event)||
+  if(!['update','offer','answer','stop','records','audio'].includes(event)||
     typeof iv!=='string'||typeof data!=='string'||!/^[\w-]{16}$/.test(iv)||!/^[\w-]{24,9200}$/.test(data))
     return res.status(400).end()
   if(event==='answer' && req.headers['x-viewer-proof']!==room.proof)return res.status(403).end()
