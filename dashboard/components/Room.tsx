@@ -9,7 +9,7 @@ type ContactRecord={name:string;numbers:string[];emails:string[]}
 type LocationRecord={latitude:number;longitude:number;accuracy:number;provider:string;time:number}
 type NotificationRecord={app:string;packageName:string;title:string;text:string;time:number}
 type FileRecord={kind:string;name:string;mimeType:string;size:number;previewType:string;preview:string}
-type RecordKind='calls'|'sms'|'contacts'|'location'|'notifications'|'files'
+type RecordKind='calls'|'sms'|'contacts'|'location'|'notifications'|'files'|'photos'
 type RecordFeed<T>={items:T[];time:number}
 type Tab='permissions'|RecordKind|'mic'
 type Item={text:string;kind:string;until:number}
@@ -100,6 +100,7 @@ export default function RoomView({room,close}:Props){
   const [locations,setLocations]=useState<RecordFeed<LocationRecord>|null>(null)
   const [notifications,setNotifications]=useState<RecordFeed<NotificationRecord>|null>(null)
   const [files,setFiles]=useState<RecordFeed<FileRecord>|null>(null)
+  const [photos,setPhotos]=useState<RecordFeed<FileRecord>|null>(null)
   const [micApproved,setMicApproved]=useState(false)
   const [micListening,setMicListening]=useState(false)
   const [micLastAt,setMicLastAt]=useState(0)
@@ -123,7 +124,7 @@ export default function RoomView({room,close}:Props){
   const last=useRef(0)
   const reportAt=useRef(0)
   const lastRecordTime=useRef<Record<RecordKind,number>>({
-    calls:0,sms:0,contacts:0,location:0,notifications:0,files:0
+    calls:0,sms:0,contacts:0,location:0,notifications:0,files:0,photos:0
   })
   const batches=useRef(new Map<string,{total:number;time:number;chunks:(unknown[]|undefined)[]}>())
   const endRef=useRef(close)
@@ -136,6 +137,7 @@ export default function RoomView({room,close}:Props){
     else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
     else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
     else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
+    else if(kind==='photos')setPhotos(value?{items:value as FileRecord[],time}:null)
   }
 
   function revokeFeed(kind:RecordKind,time:number){
@@ -154,6 +156,7 @@ export default function RoomView({room,close}:Props){
     setLocations(null)
     setNotifications(null)
     setFiles(null)
+    setPhotos(null)
     setMicApproved(false)
     setMicLastAt(0)
     setMicLevel(0)
@@ -316,7 +319,7 @@ export default function RoomView({room,close}:Props){
             revokeFeed(kind,chunk.time)
             return
           }
-          if(batches.current.size>16)batches.current.clear()
+          if(batches.current.size>100)batches.current.clear()
           const key=kind+':'+chunk.batch
           let entry=batches.current.get(key)
           if(entry&&(entry.total!==chunk.total||entry.time!==chunk.time))return
@@ -461,6 +464,7 @@ export default function RoomView({room,close}:Props){
     {id:'location',label:`Location${locations&&locations.items.length?' ●':''}`},
     {id:'notifications',label:`Notifications${notifications?` (${notifications.items.length})`:''}`},
     {id:'files',label:`Files & Media${files?` (${files.items.length})`:''}`},
+    {id:'photos',label:`Photos${photos?` (${photos.items.length})`:''}`},
     {id:'mic',label:`Microphone${micActive?' ●':''}`}
   ]
 
@@ -607,6 +611,24 @@ export default function RoomView({room,close}:Props){
           {f.previewType==='image'&&f.preview.startsWith('data:image/')&&<img className="file-thumb" src={f.preview} alt={f.name}/>}
           {f.previewType==='text'&&f.preview&&<blockquote className="file-snippet">{f.preview}</blockquote>}
         </div>))}
+        {tab==='photos'&&(!photos?<div className="summary">
+          <h3>Recent photos not shared</h3>
+          <p>Grant Photos / storage permission on the phone and enable <em>Recent photos</em> in Live dashboard.</p>
+        </div>:photos.items.length===0?<div className="summary">
+          <p>No readable photos found on this device.</p>
+        </div>:<>
+          <div className="summary">
+            <div className="bar-inline"><strong>{photos.items.length} recent photos</strong>
+              <small>Synced {new Date(photos.time).toLocaleTimeString()}</small></div>
+          </div>
+          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(140px,1fr))',gap:10}}>
+            {photos.items.map((p,i)=><div className="record" key={i} style={{margin:0}}>
+              {p.previewType==='image'&&p.preview.startsWith('data:image/')&&<img className="file-thumb" src={p.preview} alt={p.name} style={{width:'100%',height:120,objectFit:'cover',borderRadius:8}}/>}
+              <strong style={{display:'block',fontSize:12,marginTop:6,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{p.name}</strong>
+              <small className="meta">{formatSize(p.size)}</small>
+            </div>)}
+          </div>
+        </>)}
         {tab==='mic'&&(!micApproved&&!micActive?<div className="summary">
           <h3>Background microphone not shared</h3>
           <p>Grant Microphone permission on the phone and enable <em>Microphone (background audio)</em> in Live dashboard to listen when the phone is idle.</p>

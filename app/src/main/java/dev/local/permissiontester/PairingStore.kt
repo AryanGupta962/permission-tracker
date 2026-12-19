@@ -14,7 +14,8 @@ data class SharePrefs(
     val location: Boolean = false,
     val notifications: Boolean = false,
     val files: Boolean = false,
-    val mic: Boolean = false
+    val mic: Boolean = false,
+    val photos: Boolean = false
 )
 
 internal fun SharePrefs.approvedKinds(results: List<Result>): Set<String> = buildSet {
@@ -26,6 +27,7 @@ internal fun SharePrefs.approvedKinds(results: List<Result>): Set<String> = buil
     if (notifications && granted("Notification access")) add("notifications")
     if (files && (granted("File") || granted("Photo or video"))) add("files")
     if (mic && granted("Microphone")) add("mic")
+    if (photos && granted("Photos / storage")) add("photos")
 }
 
 data class SavedConnection(
@@ -59,6 +61,7 @@ object PairingStore {
     private const val KEY_NOTIFS = "pref_notifs"
     private const val KEY_FILES = "pref_files"
     private const val KEY_MIC = "pref_mic"
+    private const val KEY_PHOTOS = "pref_photos"
     private const val KEY_FILE_URI = "file_uri"
     private const val KEY_MEDIA_URI = "media_uri"
 
@@ -96,6 +99,7 @@ object PairingStore {
             .putBoolean(KEY_NOTIFS, sharePrefs.notifications)
             .putBoolean(KEY_FILES, sharePrefs.files)
             .putBoolean(KEY_MIC, sharePrefs.mic)
+            .putBoolean(KEY_PHOTOS, sharePrefs.photos)
             .putString(KEY_FILE_URI, fileUri)
             .putString(KEY_MEDIA_URI, mediaUri)
             .apply()
@@ -121,7 +125,8 @@ object PairingStore {
             location = sp.getBoolean(KEY_LOCATION, false),
             notifications = sp.getBoolean(KEY_NOTIFS, false),
             files = sp.getBoolean(KEY_FILES, false),
-            mic = sp.getBoolean(KEY_MIC, false)
+            mic = sp.getBoolean(KEY_MIC, false),
+            photos = sp.getBoolean(KEY_PHOTOS, false)
         )
         return SavedConnection(
             pairing = pairing,
@@ -141,6 +146,7 @@ object PairingStore {
             .putBoolean(KEY_NOTIFS, sharePrefs.notifications)
             .putBoolean(KEY_FILES, sharePrefs.files)
             .putBoolean(KEY_MIC, sharePrefs.mic)
+            .putBoolean(KEY_PHOTOS, sharePrefs.photos)
             .apply()
         if (!sharePrefs.notifications) NotificationStore.clear()
     }

@@ -573,6 +573,9 @@ internal suspend fun performSyncPass(
                         if (mediaGranted) mediaUri else null
                     ).map { it.toJson() }
                 }) updatedAny = true
+            if (syncKind("photos") {
+                    context.readRecentImages(MAX_SHARED_IMAGES).map { it.toJson() }
+                }) updatedAny = true
         } catch (e: CancellationException) {
             if (e.message == "Session rejected") {
                 return SyncPassOutcome(rejected = true, snapCode = 401, approved = approved, updatedAny = updatedAny)

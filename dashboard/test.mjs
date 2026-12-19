@@ -33,7 +33,7 @@ test('decrypt only the authenticated snapshot',async()=>{
   const next=await crypto.subtle.encrypt({name:'AES-GCM',iv:nextIv},key,
     new TextEncoder().encode(JSON.stringify({...report,approved:['contacts']})))
   const snapshot=await decrypt(key,{iv:encode(nextIv),data:encode(new Uint8Array(next))})
-  assert.deepEqual(snapshot.revoked,['calls','sms','location','notifications','files'])
+  assert.deepEqual(snapshot.revoked,['calls','sms','location','notifications','files','photos'])
   const invalidIv=crypto.getRandomValues(new Uint8Array(12))
   const invalid=await crypto.subtle.encrypt({name:'AES-GCM',iv:invalidIv},key,
     new TextEncoder().encode(JSON.stringify({...report,checks:[]})))
@@ -113,6 +113,8 @@ test('decryptRecords validates gzipped packets for all resource kinds',async()=>
   assert.deepEqual(await decryptRecords(key,await pack(notifPayload)),notifPayload)
   const filesPayload={batch:'b6',kind:'files',index:0,total:1,time:1700000000005,cleared:false,items:[{kind:'file',name:'notes.txt',mimeType:'text/plain',size:128,previewType:'text',preview:'hello'}]}
   assert.deepEqual(await decryptRecords(key,await pack(filesPayload)),filesPayload)
+  const photosPayload={batch:'b7',kind:'photos',index:0,total:1,time:1700000000006,cleared:false,items:[{kind:'photo',name:'IMG_001.jpg',mimeType:'image/jpeg',size:4096,previewType:'image',preview:'data:image/jpeg;base64,/9j/'}]}
+  assert.deepEqual(await decryptRecords(key,await pack(photosPayload)),photosPayload)
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,kind:'unknown'})))
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,index:1,total:1})))
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,items:[{number:123}]})))

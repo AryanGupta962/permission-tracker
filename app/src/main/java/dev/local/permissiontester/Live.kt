@@ -187,12 +187,13 @@ fun LivePanel(
     val filesGranted = fileGranted || mediaGranted
     val cameraGranted = results.any { it.name == "Camera" && it.status == Status.GRANTED }
     val micGranted = results.any { it.name == "Microphone" && it.status == Status.GRANTED }
+    val photosGranted = results.any { it.name == "Photos / storage" && it.status == Status.GRANTED }
 
     // Permission grants allow local access. Each invitation needs its own sharing choices.
     var choices by remember(input, sharing) {
         mutableStateOf(if (sharing != null) PairingStore.load(context)?.prefs ?: SharePrefs() else SharePrefs())
     }
-    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles, shareMic) = choices
+    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles, shareMic, sharePhotos) = choices
 
     val syncUiState by PairingStore.uiState.collectAsState()
     val syncCounts = syncUiState.counts
@@ -224,7 +225,7 @@ fun LivePanel(
         }
     }
 
-    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles || shareMic
+    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles || shareMic || sharePhotos
 
     Surface(shape = MaterialTheme.shapes.large) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -293,6 +294,13 @@ fun LivePanel(
                             onCheckedChange = { setChoices(choices.copy(files = it)) }
                         )
                         ApprovalToggleRow(
+                            title = "Recent photos (last $MAX_SHARED_IMAGES)",
+                            subtitle = if (photosGranted) "Granted • thumbnails of latest images"
+                                else "Grant Photos / storage permission below",
+                            checked = sharePhotos, enabled = photosGranted || sharePhotos,
+                            onCheckedChange = { setChoices(choices.copy(photos = it)) }
+                        )
+                        ApprovalToggleRow(
                             title = "Microphone (background audio)",
                             subtitle = if (micGranted) "Granted • streams encrypted audio when online & idle"
                                 else "Grant Microphone permission below",
@@ -315,7 +323,8 @@ fun LivePanel(
                                 location = shareLocation && locationGranted,
                                 notifications = shareNotifs && notifGranted,
                                 files = shareFiles && filesGranted,
-                                mic = shareMic && micGranted
+                                mic = shareMic && micGranted,
+                                photos = sharePhotos && photosGranted
                             )
                             PairingStore.save(
                                 context,
@@ -397,6 +406,13 @@ fun LivePanel(
                         else syncCounts["files"]?.let { "Sharing $it selected item(s)" } ?: if (shareFiles) "Syncing…" else "Off",
                     checked = shareFiles, enabled = filesGranted || shareFiles,
                     onCheckedChange = { setChoices(choices.copy(files = it)) }
+                )
+                ApprovalToggleRow(
+                    title = "Recent photos (last $MAX_SHARED_IMAGES)",
+                    subtitle = if (!photosGranted) "Permission not granted"
+                        else syncCounts["photos"]?.let { "Sharing $it recent photos" } ?: if (sharePhotos) "Syncing…" else "Off",
+                    checked = sharePhotos, enabled = photosGranted || sharePhotos,
+                    onCheckedChange = { setChoices(choices.copy(photos = it)) }
                 )
                 ApprovalToggleRow(
                     title = "Microphone (background audio)",

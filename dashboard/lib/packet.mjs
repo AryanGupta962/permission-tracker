@@ -21,7 +21,7 @@ async function gunzip(bytes){
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
 }
 
-const RECORD_KINDS=['calls','sms','contacts','location','notifications','files']
+const RECORD_KINDS=['calls','sms','contacts','location','notifications','files','photos']
 const APPROVED_KINDS=[...RECORD_KINDS,'mic']
 
 const IMA_INDEX_TABLE=[-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8]
@@ -82,7 +82,7 @@ export async function decryptRecords(key,packet){
   const {batch,kind,index,total,time,cleared=false,items}=payload||{}
   if(typeof batch!=='string'||!batch||batch.length>64)throw new Error('Invalid batch')
   if(!RECORD_KINDS.includes(kind))throw new Error('Invalid record kind')
-  if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||total<1||total>50||index<0||index>=total)
+  if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||total<1||total>80||index<0||index>=total)
     throw new Error('Invalid chunk bounds')
   if(!Number.isSafeInteger(time))throw new Error('Invalid time')
   if(typeof cleared!=='boolean'||!Array.isArray(items)||items.length>200)throw new Error('Invalid items')

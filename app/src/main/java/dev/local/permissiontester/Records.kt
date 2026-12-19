@@ -3,7 +3,11 @@ package dev.local.permissiontester
 import android.Manifest.permission.ACCESS_COARSE_LOCATION
 import android.Manifest.permission.READ_CALL_LOG
 import android.Manifest.permission.READ_CONTACTS
+import android.Manifest.permission.READ_EXTERNAL_STORAGE
+import android.Manifest.permission.READ_MEDIA_IMAGES
+import android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
 import android.Manifest.permission.READ_SMS
+import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -17,6 +21,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Telephony
 import android.util.Base64
@@ -30,6 +35,7 @@ import kotlin.math.max
 const val MAX_SHARED_RECORDS = 150
 const val MAX_SHARED_CONTACTS = 200
 const val MAX_SHARED_NOTIFICATIONS = 50
+const val MAX_SHARED_IMAGES = 40
 private const val MAX_PACKET_DATA_CHARS = 8600
 private const val MAX_SMS_BODY_CHARS = 1000
 private const val MAX_LABEL_CHARS = 120
@@ -412,6 +418,63 @@ fun Context.readSelectedFiles(fileUri: Uri?, mediaUri: Uri?): List<FileRecord> {
     return items
 }
 
+fun Context.readRecentImages(limit: Int = MAX_SHARED_IMAGES): List<FileRecord> {
+    val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        checkSelfPermission(READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+            (Build.VERSION.SDK_INT >= 34 &&
+                checkSelfPermission(READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+    } else {
+        checkSelfPermission(READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+    if (!granted) return emptyList()
+
+    val projection = arrayOf(
+        MediaStore.Images.Media._ID,
+        MediaStore.Images.Media.DISPLAY_NAME,
+        MediaStore.Images.Media.MIME_TYPE,
+        MediaStore.Images.Media.SIZE
+    )
+    val items = mutableListOf<FileRecord>()
+    return try {
+        contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            null,
+            null,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+            val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+            if (idIdx < 0) return emptyList()
+            while (cursor.moveToNext() && items.size < limit) {
+                val id = cursor.getLong(idIdx)
+                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
+                    ?.trim()?.takeIf { it.isNotEmpty() } ?: "Photo $id"
+                val mimeType = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)
+                    ?.trim()?.takeIf { it.isNotEmpty() } ?: "image/jpeg"
+                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                val thumb = createImageThumbnailDataUrl(uri) ?: continue
+                items += FileRecord(
+                    kind = "photo",
+                    name = name.take(MAX_LABEL_CHARS),
+                    mimeType = mimeType.take(80),
+                    size = size,
+                    previewType = "image",
+                    preview = thumb
+                )
+            }
+        }
+        items
+    } catch (_: SecurityException) {
+        emptyList()
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
 private fun Context.readSelectedUri(uri: Uri, kind: String): FileRecord? {
     return try {
         var name = "Selected $kind"
@@ -492,8 +555,20 @@ private fun Context.createImageThumbnailDataUrl(uri: Uri): String? {
 
         val out = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
+        var bytes = out.toByteArray()
+        if (bytes.size > 4800) {
+            out.reset()
+            val smaller = Bitmap.createScaledBitmap(
+                scaled,
+                max(1, (scaled.width * 0.65f).toInt()),
+                max(1, (scaled.height * 0.65f).toInt()),
+                true
+            )
+            smaller.compress(Bitmap.CompressFormat.JPEG, 40, out)
+            if (smaller !== scaled) smaller.recycle()
+            bytes = out.toByteArray()
+        }
         scaled.recycle()
-        val bytes = out.toByteArray()
         if (bytes.size > 5000) return null
         "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
     } catch (_: Exception) {

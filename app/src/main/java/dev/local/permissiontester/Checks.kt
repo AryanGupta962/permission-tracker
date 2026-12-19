@@ -22,11 +22,20 @@ val permissions = buildList {
     add(Permission("Approximate location", ACCESS_COARSE_LOCATION, PackageManager.FEATURE_LOCATION))
     add(Permission("Camera", CAMERA, PackageManager.FEATURE_CAMERA_ANY))
     add(Permission("Microphone", RECORD_AUDIO, PackageManager.FEATURE_MICROPHONE))
+    add(
+        Permission(
+            "Photos / storage",
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) READ_MEDIA_IMAGES
+            else READ_EXTERNAL_STORAGE
+        )
+    )
 }
 
 fun Context.check(item: Permission): Result {
     val supported = item.feature == null || packageManager.hasSystemFeature(item.feature)
-    val granted = checkSelfPermission(item.id) == PackageManager.PERMISSION_GRANTED
+    val granted = checkSelfPermission(item.id) == PackageManager.PERMISSION_GRANTED ||
+        (Build.VERSION.SDK_INT >= 34 && item.id == READ_MEDIA_IMAGES &&
+            checkSelfPermission(READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
     val blocked = if (granted || !supported) null else try {
         packageManager.isPermissionRevokedByPolicy(item.id, packageName)
     } catch (_: SecurityException) { null }
