@@ -112,4 +112,34 @@ class RecordsTest {
             assertTrue(json.contains("\"total\":3"))
         }
     }
+
+    @Test fun packRecordPacketsSupportsAppendAndHasMoreFlags() {
+        val key = ByteArray(32) { (it + 19).toByte() }
+        val items = listOf(FileRecord("photo", "p1.jpg", "image/jpeg", 1024L, "image", "data:image/jpeg;base64,AAAA").toJson())
+        val packets = packRecordPackets(
+            "photos",
+            items,
+            key,
+            encoder,
+            now = 1700000099000L,
+            batchId = "pg1",
+            append = true,
+            hasMore = true
+        )
+        assertEquals(1, packets.size)
+        val json = decryptPacket(packets.first(), key)
+        assertTrue(json.contains("\"append\":true"))
+        assertTrue(json.contains("\"hasMore\":true"))
+    }
+
+    @Test fun packPhotoErrorPacketProducesValidEncryptedError() {
+        val key = ByteArray(32) { (it + 23).toByte() }
+        val packet = packPhotoErrorPacket("back", "Camera disabled", key, encoder, time = 1700000001000L, photoId = "err1")
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decoder(packet.iv)))
+        val json = cipher.doFinal(decoder(packet.data)).toString(Charsets.UTF_8)
+        assertTrue(json.contains("\"id\":\"err1\""))
+        assertTrue(json.contains("\"facing\":\"back\""))
+        assertTrue(json.contains("\"error\":\"Camera disabled\""))
+    }
 }

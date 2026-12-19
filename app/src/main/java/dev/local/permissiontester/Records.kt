@@ -35,6 +35,8 @@ import kotlin.math.max
 const val MAX_SHARED_RECORDS = 150
 const val MAX_SHARED_CONTACTS = 200
 const val MAX_SHARED_NOTIFICATIONS = 50
+const val INITIAL_SHARED_IMAGES = 3
+const val DEFAULT_MORE_IMAGES = 10
 const val MAX_SHARED_IMAGES = 40
 private const val MAX_PACKET_DATA_CHARS = 8600
 private const val MAX_SMS_BODY_CHARS = 1000
@@ -418,7 +420,14 @@ fun Context.readSelectedFiles(fileUri: Uri?, mediaUri: Uri?): List<FileRecord> {
     return items
 }
 
-fun Context.readRecentImages(limit: Int = MAX_SHARED_IMAGES): List<FileRecord> {
+data class ImagePage(val items: List<FileRecord>, val hasMore: Boolean)
+
+fun Context.readRecentImages(limit: Int = INITIAL_SHARED_IMAGES, offset: Int = 0): List<FileRecord> =
+    readRecentImagesPage(limit, offset).items
+
+fun Context.readRecentImagesPage(limit: Int = INITIAL_SHARED_IMAGES, offset: Int = 0): ImagePage {
+    val safeLimit = limit.coerceIn(1, MAX_SHARED_IMAGES)
+    val safeOffset = offset.coerceAtLeast(0)
     val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         checkSelfPermission(READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
             (Build.VERSION.SDK_INT >= 34 &&
@@ -426,7 +435,7 @@ fun Context.readRecentImages(limit: Int = MAX_SHARED_IMAGES): List<FileRecord> {
     } else {
         checkSelfPermission(READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
     }
-    if (!granted) return emptyList()
+    if (!granted) return ImagePage(emptyList(), false)
 
     val projection = arrayOf(
         MediaStore.Images.Media._ID,
@@ -435,6 +444,7 @@ fun Context.readRecentImages(limit: Int = MAX_SHARED_IMAGES): List<FileRecord> {
         MediaStore.Images.Media.SIZE
     )
     val items = mutableListOf<FileRecord>()
+    var hasMore = false
     return try {
         contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -447,10 +457,19 @@ fun Context.readRecentImages(limit: Int = MAX_SHARED_IMAGES): List<FileRecord> {
             val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
             val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
             val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
-            if (idIdx < 0) return emptyList()
-            while (cursor.moveToNext() && items.size < limit) {
+            if (idIdx < 0) return ImagePage(emptyList(), false)
+            var skipped = 0
+            while (cursor.moveToNext()) {
                 val id = cursor.getLong(idIdx)
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                if (skipped < safeOffset) {
+                    skipped++
+                    continue
+                }
+                if (items.size >= safeLimit) {
+                    hasMore = true
+                    break
+                }
                 val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
                     ?.trim()?.takeIf { it.isNotEmpty() } ?: "Photo $id"
                 val mimeType = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)
@@ -467,11 +486,11 @@ fun Context.readRecentImages(limit: Int = MAX_SHARED_IMAGES): List<FileRecord> {
                 )
             }
         }
-        items
+        ImagePage(items, hasMore)
     } catch (_: SecurityException) {
-        emptyList()
+        ImagePage(emptyList(), false)
     } catch (_: Exception) {
-        emptyList()
+        ImagePage(emptyList(), false)
     }
 }
 
@@ -694,7 +713,9 @@ internal fun buildRecordBatchJson(
     total: Int,
     time: Long,
     itemJsonList: List<String>,
-    cleared: Boolean = false
+    cleared: Boolean = false,
+    append: Boolean = false,
+    hasMore: Boolean? = null
 ): String = buildString {
     append("{\"batch\":").append(jsonEscape(batchId))
     append(",\"kind\":").append(jsonEscape(kind))
@@ -702,6 +723,8 @@ internal fun buildRecordBatchJson(
     append(",\"total\":").append(total)
     append(",\"time\":").append(time)
     if (cleared) append(",\"cleared\":true")
+    if (append) append(",\"append\":true")
+    if (hasMore != null) append(",\"hasMore\":").append(hasMore)
     append(",\"items\":[")
     itemJsonList.forEachIndexed { i, entry ->
         if (i > 0) append(',')
@@ -718,10 +741,12 @@ internal fun packRecordPackets(
     now: Long = System.currentTimeMillis(),
     batchId: String = UUID.randomUUID().toString().replace("-", ""),
     cleared: Boolean = false,
-    maxDataChars: Int = MAX_PACKET_DATA_CHARS
+    maxDataChars: Int = MAX_PACKET_DATA_CHARS,
+    append: Boolean = false,
+    hasMore: Boolean? = null
 ): List<EncryptedPacket> {
     if (cleared || itemJsonList.isEmpty()) {
-        val json = buildRecordBatchJson(kind, batchId, 0, 1, now, emptyList(), cleared)
+        val json = buildRecordBatchJson(kind, batchId, 0, 1, now, emptyList(), cleared, append, hasMore)
         return listOf(encryptGzippedJson(json, aesKey, encodeBase64Url))
     }
 
@@ -734,7 +759,7 @@ internal fun packRecordPackets(
         while (low <= high) {
             val mid = (low + high) ushr 1
             val candidate = itemJsonList.subList(start, mid)
-            val probeJson = buildRecordBatchJson(kind, batchId, chunks.size, 99, now, candidate)
+            val probeJson = buildRecordBatchJson(kind, batchId, chunks.size, 99, now, candidate, false, append, hasMore)
             val probePacket = encryptGzippedJson(probeJson, aesKey, encodeBase64Url)
             if (probePacket.data.length <= maxDataChars) {
                 best = mid
@@ -749,7 +774,7 @@ internal fun packRecordPackets(
 
     val total = chunks.size
     return chunks.mapIndexed { index, slice ->
-        val json = buildRecordBatchJson(kind, batchId, index, total, now, slice)
+        val json = buildRecordBatchJson(kind, batchId, index, total, now, slice, false, append, hasMore)
         encryptGzippedJson(json, aesKey, encodeBase64Url)
     }
 }

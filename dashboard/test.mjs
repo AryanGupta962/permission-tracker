@@ -115,6 +115,9 @@ test('decryptRecords validates gzipped packets for all resource kinds',async()=>
   assert.deepEqual(await decryptRecords(key,await pack(filesPayload)),filesPayload)
   const photosPayload={batch:'b7',kind:'photos',index:0,total:1,time:1700000000006,cleared:false,items:[{kind:'photo',name:'IMG_001.jpg',mimeType:'image/jpeg',size:4096,previewType:'image',preview:'data:image/jpeg;base64,/9j/'}]}
   assert.deepEqual(await decryptRecords(key,await pack(photosPayload)),photosPayload)
+  const morePhotosPayload={...photosPayload,batch:'b8',append:true,hasMore:false}
+  assert.deepEqual(await decryptRecords(key,await pack(morePhotosPayload)),morePhotosPayload)
+  await assert.rejects(decryptRecords(key,await pack({...photosPayload,hasMore:'yes'})),/Invalid hasMore/)
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,kind:'unknown'})))
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,index:1,total:1})))
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,items:[{number:123}]})))
@@ -159,4 +162,12 @@ test('decryptPhotoChunk validates camera photo chunks',async()=>{
   assert.equal(chunk.facing,'front')
   assert.equal(chunk.total,2)
   assert.deepEqual([...chunk.bytes],[1,2,3,4])
+  const errIv=crypto.getRandomValues(new Uint8Array(12))
+  const errData=await crypto.subtle.encrypt({name:'AES-GCM',iv:errIv},key,new TextEncoder().encode(JSON.stringify({
+    id:'e1',facing:'back',t:1700000000950,error:'Camera busy'
+  })))
+  const errChunk=await decryptPhotoChunk(key,{iv:encode(errIv),data:encode(new Uint8Array(errData))})
+  assert.equal(errChunk.id,'e1')
+  assert.equal(errChunk.facing,'back')
+  assert.equal(errChunk.error,'Camera busy')
 })

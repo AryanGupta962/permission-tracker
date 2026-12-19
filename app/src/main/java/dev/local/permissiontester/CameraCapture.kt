@@ -61,16 +61,44 @@ internal fun packPhotoPackets(
     }
 }
 
+internal sealed class CaptureResult {
+    class Success(val bytes: ByteArray) : CaptureResult()
+    class Failure(val reason: String) : CaptureResult()
+}
+
+internal fun packPhotoErrorPacket(
+    facing: String,
+    reason: String,
+    keyBytes: ByteArray,
+    encoder: (ByteArray) -> String,
+    time: Long = System.currentTimeMillis(),
+    photoId: String = UUID.randomUUID().toString()
+): EncryptedPacket {
+    val safeId = jsonEscape(photoId)
+    val safeFacing = jsonEscape(if (facing == "front") "front" else "back")
+    val safeReason = jsonEscape(reason.take(200))
+    val payload = """{"id":$safeId,"facing":$safeFacing,"t":$time,"error":$safeReason}"""
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"))
+    return EncryptedPacket(
+        iv = encoder(cipher.iv),
+        data = encoder(cipher.doFinal(payload.toByteArray()))
+    )
+}
+
 internal object CameraCapture {
     private val captureMutex = Mutex()
 
-    suspend fun captureJpeg(context: Context, facing: String): ByteArray? = captureMutex.withLock {
+    suspend fun captureJpeg(context: Context, facing: String): CaptureResult = captureMutex.withLock {
         captureJpegLocked(context, facing)
     }
 
-    private suspend fun captureJpegLocked(context: Context, facing: String): ByteArray? {
-        if (context.checkSelfPermission(CAMERA) != PackageManager.PERMISSION_GRANTED) return null
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return null
+    private suspend fun captureJpegLocked(context: Context, facing: String): CaptureResult {
+        if (context.checkSelfPermission(CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return CaptureResult.Failure("Camera permission not granted on the phone.")
+        }
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return CaptureResult.Failure("Camera service unavailable.")
         val targetFacing = if (facing == "front") {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
@@ -80,7 +108,7 @@ internal object CameraCapture {
             runCatching {
                 manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
             }.getOrDefault(false)
-        } ?: return null
+        } ?: return CaptureResult.Failure("Requested $facing camera not found.")
 
         val chars = manager.getCameraCharacteristics(cameraId)
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
@@ -90,7 +118,7 @@ internal object CameraCapture {
             .orEmpty()
         val chosen = sizes.firstOrNull { it.width >= 640 && it.height >= 480 }
             ?: sizes.lastOrNull()
-            ?: return null
+            ?: return CaptureResult.Failure("No compatible JPEG output size.")
 
         val thread = HandlerThread("CamCapture").apply { start() }
         val handler = Handler(thread.looper)
@@ -102,25 +130,35 @@ internal object CameraCapture {
 
         return try {
             withTimeoutOrNull(12_000L) {
-                val opened = CompletableDeferred<CameraDevice?>()
+                val opened = CompletableDeferred<Pair<CameraDevice?, String?>>()
                 manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        opened.complete(camera)
+                        opened.complete(camera to null)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
-                        opened.complete(null)
+                        opened.complete(null to "Camera disconnected.")
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
-                        opened.complete(null)
+                        val msg = when (error) {
+                            ERROR_CAMERA_IN_USE -> "Camera is in use by another app."
+                            ERROR_MAX_CAMERAS_IN_USE -> "Maximum cameras in use."
+                            ERROR_CAMERA_DISABLED -> "Camera disabled by device policy or background restriction."
+                            else -> "Camera error ($error)."
+                        }
+                        opened.complete(null to msg)
                     }
                 }, handler)
 
-                device = opened.await() ?: return@withTimeoutOrNull null
-                val cam = device!!
+                val (openedDevice, openError) = opened.await()
+                if (openedDevice == null) {
+                    return@withTimeoutOrNull CaptureResult.Failure(openError ?: "Unable to open camera.")
+                }
+                device = openedDevice
+                val cam = openedDevice
 
                 reader = ImageReader.newInstance(chosen.width, chosen.height, ImageFormat.JPEG, 2)
                 val jpegDeferred = CompletableDeferred<ByteArray?>()
@@ -155,15 +193,15 @@ internal object CameraCapture {
                     handler
                 )
 
-                session = sessionDeferred.await() ?: return@withTimeoutOrNull null
+                session = sessionDeferred.await()
+                    ?: return@withTimeoutOrNull CaptureResult.Failure("Camera session configuration failed.")
                 val previewReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                     addTarget(previewSurface!!)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 }.build()
                 session!!.setRepeatingRequest(previewReq, null, handler)
-                delay(400L)
-                runCatching { session!!.stopRepeating() }
+                delay(450L)
 
                 val stillReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(reader!!.surface)
@@ -172,13 +210,19 @@ internal object CameraCapture {
                 }.build()
                 session!!.capture(stillReq, null, handler)
 
-                val rawJpeg = jpegDeferred.await() ?: return@withTimeoutOrNull null
-                normalizeJpeg(rawJpeg, sensorOrientation, targetFacing == CameraCharacteristics.LENS_FACING_FRONT)
-            }
+                val rawJpeg = jpegDeferred.await()
+                    ?: return@withTimeoutOrNull CaptureResult.Failure("Camera returned no image.")
+                val normalized = normalizeJpeg(
+                    rawJpeg,
+                    sensorOrientation,
+                    targetFacing == CameraCharacteristics.LENS_FACING_FRONT
+                ) ?: return@withTimeoutOrNull CaptureResult.Failure("Failed to process captured image.")
+                CaptureResult.Success(normalized)
+            } ?: CaptureResult.Failure("Camera capture timed out.")
         } catch (_: SecurityException) {
-            null
-        } catch (_: Exception) {
-            null
+            CaptureResult.Failure("Android blocked camera access while the app is closed or backgrounded.")
+        } catch (e: Exception) {
+            CaptureResult.Failure("Camera failed: ${e.message ?: e.javaClass.simpleName}")
         } finally {
             runCatching { session?.close() }
             runCatching { device?.close() }

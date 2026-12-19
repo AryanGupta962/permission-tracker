@@ -129,6 +129,9 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
 internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "audio")
 
+internal fun sendPhotoErrorPacket(pair: Pairing, packet: EncryptedPacket): Int =
+    postPacket(pair, packet.iv, packet.data, "photo")
+
 internal suspend fun sendPhotoPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
     var lastCode = 204
     for ((index, packet) in packets.withIndex()) {
@@ -319,8 +322,8 @@ fun LivePanel(
                             onCheckedChange = { setChoices(choices.copy(files = it)) }
                         )
                         ApprovalToggleRow(
-                            title = "Recent photos (last $MAX_SHARED_IMAGES)",
-                            subtitle = if (photosGranted) "Granted • thumbnails of latest images"
+                            title = "Recent photos (latest $INITIAL_SHARED_IMAGES, load more on demand)",
+                            subtitle = if (photosGranted) "Granted • thumbnails loaded on demand"
                                 else "Grant Photos / storage permission below",
                             checked = sharePhotos, enabled = photosGranted || sharePhotos,
                             onCheckedChange = { setChoices(choices.copy(photos = it)) }
@@ -441,9 +444,9 @@ fun LivePanel(
                     onCheckedChange = { setChoices(choices.copy(files = it)) }
                 )
                 ApprovalToggleRow(
-                    title = "Recent photos (last $MAX_SHARED_IMAGES)",
+                    title = "Recent photos (latest $INITIAL_SHARED_IMAGES, load more on demand)",
                     subtitle = if (!photosGranted) "Permission not granted"
-                        else syncCounts["photos"]?.let { "Sharing $it recent photos" } ?: if (sharePhotos) "Syncing…" else "Off",
+                        else syncCounts["photos"]?.let { "Sharing $it latest photo(s)" } ?: if (sharePhotos) "Syncing…" else "Off",
                     checked = sharePhotos, enabled = photosGranted || sharePhotos,
                     onCheckedChange = { setChoices(choices.copy(photos = it)) }
                 )

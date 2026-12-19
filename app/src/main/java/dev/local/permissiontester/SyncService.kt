@@ -18,6 +18,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -47,7 +48,10 @@ class SyncService : Service() {
     private var micWakeLock: PowerManager.WakeLock? = null
     private var commandJob: Job? = null
     private var commandSessionToken: String? = null
+    private var commandWakeLock: PowerManager.WakeLock? = null
+    private var commandWifiLock: WifiManager.WifiLock? = null
     private var stopJob: Job? = null
+    private var activeFgsType: Int = 0
     private val wakeSignal = Channel<Boolean>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -122,6 +126,7 @@ class SyncService : Service() {
 
     private fun stopSelfAndCleanup() {
         isRunning = false
+        activeFgsType = 0
         stopCommandListener()
         stopMicStreaming()
         LocationTracker.stop(this)
@@ -181,18 +186,24 @@ class SyncService : Service() {
             if (includeMic && micGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             if (includeLocation && locGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             if (includeCamera && camGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            // Avoid downgrading or redundantly restarting foreground if all requested types are already active.
+            if (activeFgsType != 0 && (activeFgsType and fgsType) == fgsType) return
             try {
                 startForeground(NOTIF_ID, notification, fgsType)
+                activeFgsType = fgsType
             } catch (_: SecurityException) {
                 val fallbackType = if (includeLocation && locGranted) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                 } else {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 }
+                if (activeFgsType != 0 && (activeFgsType and fallbackType) == fallbackType) return
                 try {
                     startForeground(NOTIF_ID, notification, fallbackType)
+                    activeFgsType = fallbackType
                 } catch (_: SecurityException) {
                     startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    activeFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 }
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -202,13 +213,17 @@ class SyncService : Service() {
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             }
+            if (activeFgsType != 0 && (activeFgsType and fgsType) == fgsType) return
             try {
                 startForeground(NOTIF_ID, notification, fgsType)
+                activeFgsType = fgsType
             } catch (_: SecurityException) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                activeFgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             }
         } else {
             startForeground(NOTIF_ID, notification)
+            activeFgsType = -1
         }
     }
 
@@ -328,15 +343,58 @@ class SyncService : Service() {
         micWakeLock = null
     }
 
+    private fun decryptCommand(rawData: String, keyBytes: ByteArray): JSONObject? = runCatching {
+        val packet = JSONObject(rawData)
+        val iv = android.util.Base64.decode(packet.getString("iv"), android.util.Base64.URL_SAFE)
+        val cipherBytes = android.util.Base64.decode(packet.getString("data"), android.util.Base64.URL_SAFE)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        JSONObject(cipher.doFinal(cipherBytes).toString(Charsets.UTF_8))
+    }.getOrNull()
+
+    private suspend fun <T> withCommandWakeLock(tag: String, block: suspend () -> T): T {
+        val pm = getSystemService(PowerManager::class.java)
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PermissionTester::$tag")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire(30_000L) }
+        }
+        return try {
+            block()
+        } finally {
+            runCatching { if (wl?.isHeld == true) wl.release() }
+        }
+    }
+
     private fun ensureCommandListener(saved: SavedConnection) {
         if (commandJob?.isActive == true && commandSessionToken == saved.pairing.token) return
         stopCommandListener()
         commandSessionToken = saved.pairing.token
+        val pm = getSystemService(PowerManager::class.java)
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PermissionTester::CommandListener")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire() }
+        }
+        commandWakeLock = wl
+        val wm = applicationContext.getSystemService(WifiManager::class.java)
+        @Suppress("DEPRECATION")
+        val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        val wfl = wm?.createWifiLock(wifiMode, "PermissionTester::CommandWifi")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire() }
+        }
+        commandWifiLock = wfl
         commandJob = scope.launch(Dispatchers.IO) {
+            try {
             val keyBytes = decodeKey(saved.pairing)
             while (true) {
                 val current = PairingStore.load(this@SyncService)
-                if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.camera || !isOnline()) {
+                if (current == null || current.pairing.token != saved.pairing.token ||
+                    (!current.prefs.camera && !current.prefs.photos) || !isOnline()
+                ) {
                     break
                 }
                 val config = try {
@@ -354,33 +412,80 @@ class SyncService : Service() {
                     config = config,
                     shouldContinue = {
                         val latest = PairingStore.load(this@SyncService)
-                        latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.camera && isOnline()
+                        latest != null && latest.pairing.token == saved.pairing.token &&
+                            (latest.prefs.camera || latest.prefs.photos) && isOnline()
                     },
                     onEvent = { event, rawData ->
-                        if (event != "capture") return@listen
                         val latest = PairingStore.load(this@SyncService) ?: return@listen
-                        if (!latest.prefs.camera) return@listen
-                        val cmd = runCatching {
-                            val packet = JSONObject(rawData)
-                            val iv = android.util.Base64.decode(packet.getString("iv"), android.util.Base64.URL_SAFE)
-                            val cipherBytes = android.util.Base64.decode(packet.getString("data"), android.util.Base64.URL_SAFE)
-                            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-                            JSONObject(cipher.doFinal(cipherBytes).toString(Charsets.UTF_8))
-                        }.getOrNull() ?: return@listen
-                        if (cmd.optString("cmd") != "capture") return@listen
+                        if (latest.pairing.token != saved.pairing.token) return@listen
+                        val cmd = decryptCommand(rawData, keyBytes) ?: return@listen
                         val t = cmd.optLong("t", 0L)
                         if (kotlin.math.abs(System.currentTimeMillis() - t) > 30_000L) return@listen
-                        val facing = if (cmd.optString("facing") == "front") "front" else "back"
-                        val jpeg = CameraCapture.captureJpeg(this@SyncService, facing) ?: return@listen
-                        val packets = packPhotoPackets(jpeg, facing, keyBytes, ::encode)
-                        sendPhotoPackets(saved.pairing, packets) {
-                            val active = PairingStore.load(this@SyncService)
-                            active != null && active.pairing.token == saved.pairing.token && active.prefs.camera
+
+                        when (event) {
+                            "capture" -> {
+                                if (!latest.prefs.camera || cmd.optString("cmd") != "capture") return@listen
+                                val facing = if (cmd.optString("facing") == "front") "front" else "back"
+                                withCommandWakeLock("CamCapture") {
+                                    // Re-assert foreground type when possible before opening camera.
+                                    runCatching {
+                                        ensureForeground(
+                                            latest.pairing.host,
+                                            latest.prefs.mic,
+                                            latest.prefs.location,
+                                            latest.prefs.camera
+                                        )
+                                    }
+                                    when (val result = CameraCapture.captureJpeg(this@SyncService, facing)) {
+                                        is CaptureResult.Success -> {
+                                            val packets = packPhotoPackets(result.bytes, facing, keyBytes, ::encode)
+                                            sendPhotoPackets(saved.pairing, packets) {
+                                                val active = PairingStore.load(this@SyncService)
+                                                active != null &&
+                                                    active.pairing.token == saved.pairing.token &&
+                                                    active.prefs.camera
+                                            }
+                                        }
+                                        is CaptureResult.Failure -> {
+                                            val errPacket = packPhotoErrorPacket(facing, result.reason, keyBytes, ::encode)
+                                            runCatching { sendPhotoErrorPacket(saved.pairing, errPacket) }
+                                        }
+                                    }
+                                }
+                            }
+                            "photos" -> {
+                                if (!latest.prefs.photos || cmd.optString("cmd") != "photos") return@listen
+                                val offset = cmd.optInt("offset", 0).coerceAtLeast(0)
+                                val limit = cmd.optInt("limit", DEFAULT_MORE_IMAGES).coerceIn(1, DEFAULT_MORE_IMAGES)
+                                withCommandWakeLock("PhotoLoad") {
+                                    val page = readRecentImagesPage(limit = limit, offset = offset)
+                                    val serialized = page.items.map { it.toJson() }
+                                    val packets = packRecordPackets(
+                                        "photos",
+                                        serialized,
+                                        keyBytes,
+                                        ::encode,
+                                        append = true,
+                                        hasMore = page.hasMore
+                                    )
+                                    sendRecordPackets(saved.pairing, packets) {
+                                        val active = PairingStore.load(this@SyncService)
+                                        active != null &&
+                                            active.pairing.token == saved.pairing.token &&
+                                            active.prefs.photos
+                                    }
+                                }
+                            }
                         }
                     }
                 )
                 delay(3_000L)
+            }
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
+                if (commandWakeLock === wl) commandWakeLock = null
+                runCatching { if (wfl?.isHeld == true) wfl.release() }
+                if (commandWifiLock === wfl) commandWifiLock = null
             }
         }
     }
@@ -389,6 +494,10 @@ class SyncService : Service() {
         commandJob?.cancel()
         commandJob = null
         commandSessionToken = null
+        runCatching { if (commandWakeLock?.isHeld == true) commandWakeLock?.release() }
+        commandWakeLock = null
+        runCatching { if (commandWifiLock?.isHeld == true) commandWifiLock?.release() }
+        commandWifiLock = null
     }
 
     private fun ensureLoopRunning() {
@@ -455,7 +564,7 @@ class SyncService : Service() {
                         } else {
                             stopMicStreaming()
                         }
-                        if ("camera" in outcome.approved) {
+                        if ("camera" in outcome.approved || "photos" in outcome.approved) {
                             ensureCommandListener(saved)
                         } else {
                             stopCommandListener()
@@ -597,6 +706,7 @@ internal suspend fun performSyncPass(
         val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
 
         var rejected = false
+        val stHasMore = mutableMapOf<String, Boolean?>()
         suspend fun syncKind(kind: String, loader: () -> List<String>): Boolean {
             if (rejected || PairingStore.load(context) != saved) return false
             val st = states.getOrPut(kind) { ResourceSyncState() }
@@ -605,7 +715,7 @@ internal suspend fun performSyncPass(
                 val digest = serialized.joinToString("\n")
                 if (forceSync || !st.onDashboard || digest != st.lastDigest) {
                     val packets = withContext(Dispatchers.IO) {
-                        packRecordPackets(kind, serialized, keyBytes, ::encode)
+                        packRecordPackets(kind, serialized, keyBytes, ::encode, hasMore = stHasMore[kind])
                     }
                     val code = try {
                         sendRecordPackets(session, packets) { PairingStore.load(context) == saved }
@@ -671,7 +781,9 @@ internal suspend fun performSyncPass(
                 ).map { it.toJson() }
             }) updatedAny = true
         if (!rejected && syncKind("photos") {
-                context.readRecentImages(MAX_SHARED_IMAGES).map { it.toJson() }
+                val page = context.readRecentImagesPage(INITIAL_SHARED_IMAGES, offset = 0)
+                stHasMore["photos"] = page.hasMore
+                page.items.map { it.toJson() }
             }) updatedAny = true
         if (rejected) {
             return SyncPassOutcome(rejected = true, snapCode = 401, approved = approved, updatedAny = updatedAny)

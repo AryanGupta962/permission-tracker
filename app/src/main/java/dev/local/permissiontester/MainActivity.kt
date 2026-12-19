@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private var confirmHide by mutableStateOf(false)
     private val request = registerForActivityResult(RequestPermission()) {
         refresh()
+        if (it && PairingStore.load(this) != null) SyncService.syncNow(this)
         if (!it) message("Permission unavailable. You can review access in Settings.")
     }
     private val document = registerForActivityResult(OpenDocument()) {

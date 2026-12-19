@@ -31,7 +31,7 @@ internal object PusherListener {
             var socket: SSLSocket? = null
             try {
                 socket = (SSLSocketFactory.getDefault().createSocket(host, 443) as SSLSocket).apply {
-                    soTimeout = 90_000
+                    soTimeout = 50_000
                     startHandshake()
                 }
                 val out = socket.outputStream
@@ -64,7 +64,7 @@ internal object PusherListener {
                 coroutineScope {
                     val pingJob = launch(Dispatchers.IO) {
                         while (isActive && shouldContinue()) {
-                            delay(55_000L)
+                            delay(30_000L)
                             runCatching { sendTextFrame(out, """{"event":"pusher:ping","data":{}}""") }
                         }
                     }

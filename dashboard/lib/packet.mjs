@@ -78,9 +78,12 @@ export async function decryptAudio(key,packet){
 export async function decryptPhotoChunk(key,packet){
   const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},key,decode(packet.data))
   const payload=JSON.parse(new TextDecoder().decode(raw))
-  const {id,facing,t,index,total,data}=payload||{}
-  if(typeof id!=='string'||!id||id.length>64||!['front','back'].includes(facing)||
-    !Number.isSafeInteger(t)||!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||
+  const {id,facing,t,index,total,data,error}=payload||{}
+  if(typeof id!=='string'||!id||id.length>64||!['front','back'].includes(facing)||!Number.isSafeInteger(t))
+    throw new Error('Invalid photo chunk')
+  if(typeof error==='string'&&error)
+    return {id,facing,time:t,error}
+  if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||
     total<1||total>80||index<0||index>=total||typeof data!=='string'||!data)
     throw new Error('Invalid photo chunk')
   return {id,facing,time:t,index,total,bytes:decode(data)}
@@ -90,13 +93,15 @@ export async function decryptRecords(key,packet){
   const compressed=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},key,decode(packet.data))
   const raw=await gunzip(new Uint8Array(compressed))
   const payload=JSON.parse(new TextDecoder().decode(raw))
-  const {batch,kind,index,total,time,cleared=false,items}=payload||{}
+  const {batch,kind,index,total,time,cleared=false,append=false,hasMore,items}=payload||{}
   if(typeof batch!=='string'||!batch||batch.length>64)throw new Error('Invalid batch')
   if(!RECORD_KINDS.includes(kind))throw new Error('Invalid record kind')
   if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||total<1||total>80||index<0||index>=total)
     throw new Error('Invalid chunk bounds')
   if(!Number.isSafeInteger(time))throw new Error('Invalid time')
-  if(typeof cleared!=='boolean'||!Array.isArray(items)||items.length>200)throw new Error('Invalid items')
+  if(typeof cleared!=='boolean'||typeof append!=='boolean'||!Array.isArray(items)||items.length>200)
+    throw new Error('Invalid items')
+  if(hasMore!==undefined&&typeof hasMore!=='boolean')throw new Error('Invalid hasMore')
   if(cleared&&(total!==1||items.length!==0))throw new Error('Invalid clear')
   const valid=kind==='calls'
     ?items.every(x=>x&&typeof x==='object'&&typeof x.number==='string'&&typeof x.name==='string'&&
@@ -119,7 +124,10 @@ export async function decryptRecords(key,packet){
       typeof x.mimeType==='string'&&Number.isSafeInteger(x.size)&&x.size>=0&&
       typeof x.previewType==='string'&&typeof x.preview==='string')
   if(!valid)throw new Error('Invalid record item')
-  return {batch,kind,index,total,time,cleared,items}
+  const out={batch,kind,index,total,time,cleared,items}
+  if(append)out.append=true
+  if(hasMore!==undefined)out.hasMore=hasMore
+  return out
 }
 
 export function privateItem(message,now){

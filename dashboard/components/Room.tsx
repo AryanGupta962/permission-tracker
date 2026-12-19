@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture} from '../lib/session'
+import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos} from '../lib/session'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
 
 type Snapshot={device:string;time:number;checks:Record<string,string>;received:number}
@@ -102,12 +102,15 @@ export default function RoomView({room,close}:Props){
   const [notifications,setNotifications]=useState<RecordFeed<NotificationRecord>|null>(null)
   const [files,setFiles]=useState<RecordFeed<FileRecord>|null>(null)
   const [photos,setPhotos]=useState<RecordFeed<FileRecord>|null>(null)
+  const [photosHasMore,setPhotosHasMore]=useState(false)
+  const [loadingMorePhotos,setLoadingMorePhotos]=useState(false)
   const [micApproved,setMicApproved]=useState(false)
   const [micListening,setMicListening]=useState(false)
   const [micLastAt,setMicLastAt]=useState(0)
   const [micLevel,setMicLevel]=useState(0)
   const [cameraApproved,setCameraApproved]=useState(false)
   const [capturing,setCapturing]=useState<''|'front'|'back'>('')
+  const [captureError,setCaptureError]=useState('')
   const [capturedPhotos,setCapturedPhotos]=useState<CapturedPhoto[]>([])
   const [tab,setTab]=useState<Tab>('permissions')
   const [query,setQuery]=useState('')
@@ -130,9 +133,10 @@ export default function RoomView({room,close}:Props){
   const lastRecordTime=useRef<Record<RecordKind,number>>({
     calls:0,sms:0,contacts:0,location:0,notifications:0,files:0,photos:0
   })
-  const batches=useRef(new Map<string,{total:number;time:number;chunks:(unknown[]|undefined)[]}>())
+  const batches=useRef(new Map<string,{total:number;time:number;append:boolean;hasMore?:boolean;chunks:(unknown[]|undefined)[]}>())
   const photoBatches=useRef(new Map<string,{facing:'front'|'back';time:number;total:number;chunks:(Uint8Array|undefined)[]}>())
   const captureTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
+  const morePhotosTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
   const photoUrls=useRef(new Set<string>())
   const endRef=useRef(close)
   endRef.current=close
@@ -144,7 +148,10 @@ export default function RoomView({room,close}:Props){
     else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
     else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
     else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
-    else if(kind==='photos')setPhotos(value?{items:value as FileRecord[],time}:null)
+    else if(kind==='photos'){
+      setPhotos(value?{items:value as FileRecord[],time}:null)
+      if(!value){setPhotosHasMore(false);setLoadingMorePhotos(false)}
+    }
   }
 
   function revokeFeed(kind:RecordKind,time:number){
@@ -164,6 +171,9 @@ export default function RoomView({room,close}:Props){
     setNotifications(null)
     setFiles(null)
     setPhotos(null)
+    setPhotosHasMore(false)
+    setLoadingMorePhotos(false)
+    setCaptureError('')
     setMicApproved(false)
     setCameraApproved(false)
     setMicLastAt(0)
@@ -175,6 +185,7 @@ export default function RoomView({room,close}:Props){
   function release(){
     closed.current=true
     if(captureTimer.current){clearTimeout(captureTimer.current);captureTimer.current=null}
+    if(morePhotosTimer.current){clearTimeout(morePhotosTimer.current);morePhotosTimer.current=null}
     photoUrls.current.forEach(url=>URL.revokeObjectURL(url))
     photoUrls.current.clear()
     batches.current.clear()
@@ -325,7 +336,10 @@ export default function RoomView({room,close}:Props){
       })
       if(!owner)channel.bind('records',async (packet:Packet)=>{
         try{
-          const chunk=await decryptRecords(room.aes,packet)
+          const chunk=await decryptRecords(room.aes,packet) as {
+            batch:string;kind:string;index:number;total:number;time:number;cleared:boolean;
+            append?:boolean;hasMore?:boolean;items:unknown[]
+          }
           if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
           const kind=chunk.kind as RecordKind
           if(chunk.time<=lastRecordTime.current[kind])return
@@ -338,14 +352,44 @@ export default function RoomView({room,close}:Props){
           let entry=batches.current.get(key)
           if(entry&&(entry.total!==chunk.total||entry.time!==chunk.time))return
           if(!entry){
-            entry={total:chunk.total,time:chunk.time,chunks:Array(chunk.total).fill(undefined)}
+            entry={total:chunk.total,time:chunk.time,append:Boolean(chunk.append),hasMore:chunk.hasMore,chunks:Array(chunk.total).fill(undefined)}
             batches.current.set(key,entry)
           }
           entry.chunks[chunk.index]=chunk.items
           if(entry.chunks.every(Boolean)){
             batches.current.delete(key)
             lastRecordTime.current[kind]=entry.time
-            applyFeed(kind,entry.chunks.flat(),entry.time)
+            const mergedItems=entry.chunks.flat()
+            if(kind==='photos'){
+              const incoming=mergedItems as FileRecord[]
+              const photoKey=(p:FileRecord)=>p.name+'|'+p.size
+              if(entry.append){
+                if(morePhotosTimer.current){clearTimeout(morePhotosTimer.current);morePhotosTimer.current=null}
+                setLoadingMorePhotos(false)
+                setPhotosHasMore(Boolean(entry.hasMore))
+                setPhotos(prev=>{
+                  const existing=prev?.items??[]
+                  const seen=new Set(existing.map(photoKey))
+                  const extras=incoming.filter(p=>!seen.has(photoKey(p)))
+                  return {items:[...existing,...extras],time:entry!.time}
+                })
+              }else{
+                setPhotos(prev=>{
+                  const existing=prev?.items??[]
+                  const seen=new Set(incoming.map(photoKey))
+                  const kept=existing.filter(p=>!seen.has(photoKey(p)))
+                  const next=[...incoming,...kept]
+                  if(kept.length===0&&entry!.hasMore!==undefined){
+                    setPhotosHasMore(entry!.hasMore)
+                  }else if(entry!.hasMore===true){
+                    setPhotosHasMore(true)
+                  }
+                  return {items:next,time:entry!.time}
+                })
+              }
+            }else{
+              applyFeed(kind,mergedItems,entry.time)
+            }
           }
         }catch{}
       })
@@ -390,6 +434,12 @@ export default function RoomView({room,close}:Props){
         try{
           const chunk=await decryptPhotoChunk(room.aes,packet)
           if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
+          if('error' in chunk&&chunk.error){
+            if(captureTimer.current){clearTimeout(captureTimer.current);captureTimer.current=null}
+            setCapturing('')
+            setCaptureError(chunk.error)
+            return
+          }
           if(photoBatches.current.size>16)photoBatches.current.clear()
           let entry=photoBatches.current.get(chunk.id)
           if(entry&&(entry.total!==chunk.total||entry.time!==chunk.time))return
@@ -397,7 +447,7 @@ export default function RoomView({room,close}:Props){
             entry={facing:chunk.facing,time:chunk.time,total:chunk.total,chunks:Array(chunk.total).fill(undefined)}
             photoBatches.current.set(chunk.id,entry)
           }
-          entry.chunks[chunk.index]=chunk.bytes
+          entry.chunks[chunk.index!]=chunk.bytes
           if(entry.chunks.every(Boolean)){
             photoBatches.current.delete(chunk.id)
             const parts=entry.chunks as Uint8Array[]
@@ -419,6 +469,7 @@ export default function RoomView({room,close}:Props){
             })
             if(captureTimer.current){clearTimeout(captureTimer.current);captureTimer.current=null}
             setCapturing('')
+            setCaptureError('')
           }
         }catch{}
       })
@@ -507,6 +558,7 @@ export default function RoomView({room,close}:Props){
   async function triggerCapture(facing:'front'|'back'){
     if(capturing||!cameraApproved)return
     setCapturing(facing)
+    setCaptureError('')
     try{
       await sendCapture(room,facing)
       if(captureTimer.current)clearTimeout(captureTimer.current)
@@ -516,7 +568,23 @@ export default function RoomView({room,close}:Props){
       },15000)
     }catch{
       setCapturing('')
-      setStatus('Failed to send camera capture command.')
+      setCaptureError('Failed to send camera capture command.')
+    }
+  }
+
+  async function requestMorePhotos(){
+    if(loadingMorePhotos||!online||!photos)return
+    setLoadingMorePhotos(true)
+    try{
+      await sendMorePhotos(room,photos.items.length,10)
+      if(morePhotosTimer.current)clearTimeout(morePhotosTimer.current)
+      morePhotosTimer.current=setTimeout(()=>{
+        morePhotosTimer.current=null
+        setLoadingMorePhotos(false)
+      },15000)
+    }catch{
+      setLoadingMorePhotos(false)
+      setStatus('Failed to request more photos.')
     }
   }
 
@@ -685,7 +753,7 @@ export default function RoomView({room,close}:Props){
           <p>No readable photos found on this device.</p>
         </div>:<>
           <div className="summary">
-            <div className="bar-inline"><strong>{photos.items.length} recent photos</strong>
+            <div className="bar-inline"><strong>{photos.items.length} recent photo{photos.items.length===1?'':'s'}</strong>
               <small>Synced {new Date(photos.time).toLocaleTimeString()}</small></div>
           </div>
           <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(140px,1fr))',gap:10}}>
@@ -695,6 +763,12 @@ export default function RoomView({room,close}:Props){
               <small className="meta">{formatSize(p.size)}</small>
             </div>)}
           </div>
+          {photosHasMore&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            <button disabled={loadingMorePhotos||!online} onClick={requestMorePhotos}>
+              {loadingMorePhotos?'Loading more…':'Request more photos'}
+            </button>
+            {!online&&<p className="meta">Phone must be online to load more photos.</p>}
+          </div>}
         </>)}
         {tab==='mic'&&(!micApproved&&!micActive?<div className="summary">
           <h3>Background microphone not shared</h3>
@@ -728,6 +802,7 @@ export default function RoomView({room,close}:Props){
               </button>
             </div>
             {!online&&<p className="meta">Phone must be online to receive camera commands.</p>}
+            {captureError&&<p className="meta" role="alert" style={{color:'#c62828',marginTop:8}}>{captureError}</p>}
           </div>
           {capturedPhotos.map(p=><div className="record" key={p.id}>
             <div className="bar-inline">
