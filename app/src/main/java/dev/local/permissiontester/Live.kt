@@ -133,7 +133,7 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
 }
 
 internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
-    postPacket(pair, packet.iv, packet.data, "audio", timeoutMs = 3000)
+    postPacket(pair, packet.iv, packet.data, "audio", timeoutMs = 5000)
 
 internal fun sendPhotoErrorPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "photo")

@@ -35,8 +35,14 @@ import kotlin.math.max
 const val MAX_SHARED_RECORDS = 150
 const val MAX_SHARED_CONTACTS = 200
 const val MAX_SHARED_NOTIFICATIONS = 50
-const val INITIAL_SHARED_IMAGES = 3
-const val DEFAULT_MORE_IMAGES = 10
+const val INITIAL_SHARED_CALLS = 20
+const val DEFAULT_MORE_CALLS = 20
+const val INITIAL_SHARED_SMS = 10
+const val DEFAULT_MORE_SMS = 10
+const val INITIAL_SHARED_CONTACTS = 5
+const val DEFAULT_MORE_CONTACTS = 5
+const val INITIAL_SHARED_IMAGES = 1
+const val DEFAULT_MORE_IMAGES = 1
 const val MAX_SHARED_IMAGES = 40
 private const val MAX_PACKET_DATA_CHARS = 8600
 private const val MAX_SMS_BODY_CHARS = 1000
@@ -116,9 +122,18 @@ fun smsTypeLabel(type: Int): String = when (type) {
     else -> "Other"
 }
 
-fun Context.readCallLogs(limit: Int = MAX_SHARED_RECORDS): List<CallRecord> {
-    if (BuildConfig.BASIC) return emptyList()
-    if (checkSelfPermission(READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return emptyList()
+data class RecordPage<T>(val items: List<T>, val hasMore: Boolean)
+
+fun Context.readCallLogs(limit: Int = MAX_SHARED_RECORDS): List<CallRecord> =
+    readCallLogsPage(limit, offset = 0).items
+
+fun Context.readCallLogsPage(limit: Int = INITIAL_SHARED_CALLS, offset: Int = 0): RecordPage<CallRecord> {
+    if (BuildConfig.BASIC) return RecordPage(emptyList(), false)
+    if (checkSelfPermission(READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return RecordPage(emptyList(), false)
+    val safeLimit = limit.coerceIn(1, MAX_SHARED_RECORDS)
+    val safeOffset = offset.coerceAtLeast(0)
+    if (safeOffset >= MAX_SHARED_RECORDS) return RecordPage(emptyList(), false)
+    val effectiveLimit = minOf(safeLimit, MAX_SHARED_RECORDS - safeOffset)
     val projection = arrayOf(
         CallLog.Calls.NUMBER,
         CallLog.Calls.CACHED_NAME,
@@ -128,6 +143,7 @@ fun Context.readCallLogs(limit: Int = MAX_SHARED_RECORDS): List<CallRecord> {
     )
     return try {
         val items = mutableListOf<CallRecord>()
+        var hasMore = false
         contentResolver.query(
             CallLog.Calls.CONTENT_URI,
             projection,
@@ -140,7 +156,16 @@ fun Context.readCallLogs(limit: Int = MAX_SHARED_RECORDS): List<CallRecord> {
             val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
             val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
             val durationIdx = cursor.getColumnIndex(CallLog.Calls.DURATION)
-            while (items.size < limit && cursor.moveToNext()) {
+            var skipped = 0
+            while (cursor.moveToNext()) {
+                if (skipped < safeOffset) {
+                    skipped++
+                    continue
+                }
+                if (items.size >= effectiveLimit) {
+                    hasMore = (safeOffset + items.size) < MAX_SHARED_RECORDS
+                    break
+                }
                 val number = (if (numberIdx >= 0) cursor.getString(numberIdx) else null)
                     ?.trim().orEmpty().ifEmpty { "Unknown" }.take(MAX_LABEL_CHARS)
                 val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
@@ -151,11 +176,11 @@ fun Context.readCallLogs(limit: Int = MAX_SHARED_RECORDS): List<CallRecord> {
                 items += CallRecord(number, name, type, date, duration)
             }
         }
-        items
+        RecordPage(items, hasMore)
     } catch (_: SecurityException) {
-        emptyList()
+        RecordPage(emptyList(), false)
     } catch (_: Exception) {
-        emptyList()
+        RecordPage(emptyList(), false)
     }
 }
 
@@ -179,9 +204,16 @@ private fun Context.lookupContactName(address: String, cache: MutableMap<String,
     }
 }
 
-fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> {
-    if (BuildConfig.BASIC) return emptyList()
-    if (checkSelfPermission(READ_SMS) != PackageManager.PERMISSION_GRANTED) return emptyList()
+fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> =
+    readSmsMessagesPage(limit, offset = 0).items
+
+fun Context.readSmsMessagesPage(limit: Int = INITIAL_SHARED_SMS, offset: Int = 0): RecordPage<SmsRecord> {
+    if (BuildConfig.BASIC) return RecordPage(emptyList(), false)
+    if (checkSelfPermission(READ_SMS) != PackageManager.PERMISSION_GRANTED) return RecordPage(emptyList(), false)
+    val safeLimit = limit.coerceIn(1, MAX_SHARED_RECORDS)
+    val safeOffset = offset.coerceAtLeast(0)
+    if (safeOffset >= MAX_SHARED_RECORDS) return RecordPage(emptyList(), false)
+    val effectiveLimit = minOf(safeLimit, MAX_SHARED_RECORDS - safeOffset)
     val projection = arrayOf(
         Telephony.Sms.ADDRESS,
         Telephony.Sms.BODY,
@@ -192,6 +224,7 @@ fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> {
     return try {
         val items = mutableListOf<SmsRecord>()
         val contactCache = mutableMapOf<String, String>()
+        var hasMore = false
         contentResolver.query(
             Telephony.Sms.CONTENT_URI,
             projection,
@@ -204,7 +237,16 @@ fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> {
             val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
             val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
             val readIdx = cursor.getColumnIndex(Telephony.Sms.READ)
-            while (items.size < limit && cursor.moveToNext()) {
+            var skipped = 0
+            while (cursor.moveToNext()) {
+                if (skipped < safeOffset) {
+                    skipped++
+                    continue
+                }
+                if (items.size >= effectiveLimit) {
+                    hasMore = (safeOffset + items.size) < MAX_SHARED_RECORDS
+                    break
+                }
                 val address = (if (addressIdx >= 0) cursor.getString(addressIdx) else null)
                     ?.trim().orEmpty().ifEmpty { "Unknown" }.take(MAX_LABEL_CHARS)
                 val rawBody = (if (bodyIdx >= 0) cursor.getString(bodyIdx) else null).orEmpty()
@@ -220,18 +262,26 @@ fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> {
                 items += SmsRecord(address, name, body, type, date, read)
             }
         }
-        items
+        RecordPage(items, hasMore)
     } catch (_: SecurityException) {
-        emptyList()
+        RecordPage(emptyList(), false)
     } catch (_: Exception) {
-        emptyList()
+        RecordPage(emptyList(), false)
     }
 }
 
-fun Context.readContacts(limit: Int = MAX_SHARED_CONTACTS): List<ContactRecord> {
-    if (checkSelfPermission(READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return emptyList()
+fun Context.readContacts(limit: Int = MAX_SHARED_CONTACTS): List<ContactRecord> =
+    readContactsPage(limit, offset = 0).items
+
+fun Context.readContactsPage(limit: Int = INITIAL_SHARED_CONTACTS, offset: Int = 0): RecordPage<ContactRecord> {
+    if (checkSelfPermission(READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return RecordPage(emptyList(), false)
+    val safeLimit = limit.coerceIn(1, MAX_SHARED_CONTACTS)
+    val safeOffset = offset.coerceAtLeast(0)
+    if (safeOffset >= MAX_SHARED_CONTACTS) return RecordPage(emptyList(), false)
+    val effectiveLimit = minOf(safeLimit, MAX_SHARED_CONTACTS - safeOffset)
     return try {
         val names = LinkedHashMap<String, String>()
+        var hasMore = false
         contentResolver.query(
             ContactsContract.Contacts.CONTENT_URI,
             arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY),
@@ -241,14 +291,24 @@ fun Context.readContacts(limit: Int = MAX_SHARED_CONTACTS): List<ContactRecord> 
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndex(ContactsContract.Contacts._ID)
             val nameIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
-            while (names.size < limit && cursor.moveToNext()) {
+            var skipped = 0
+            while (cursor.moveToNext()) {
                 val id = if (idIdx >= 0) cursor.getString(idIdx) else null
                 if (id.isNullOrBlank()) continue
+                if (skipped < safeOffset) {
+                    skipped++
+                    continue
+                }
+                if (names.size >= effectiveLimit) {
+                    hasMore = (safeOffset + names.size) < MAX_SHARED_CONTACTS
+                    break
+                }
                 val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
                     ?.trim().orEmpty().ifEmpty { "Unnamed" }.take(MAX_LABEL_CHARS)
                 names[id] = name
             }
         }
+        if (names.isEmpty()) return RecordPage(emptyList(), false)
 
         val phones = mutableMapOf<String, LinkedHashSet<String>>()
         contentResolver.query(
@@ -296,17 +356,20 @@ fun Context.readContacts(limit: Int = MAX_SHARED_CONTACTS): List<ContactRecord> 
             }
         }
 
-        names.map { (id, name) ->
-            ContactRecord(
-                name = name,
-                numbers = phones[id]?.take(5).orEmpty(),
-                emails = emails[id]?.take(5).orEmpty()
-            )
-        }
+        RecordPage(
+            names.map { (id, name) ->
+                ContactRecord(
+                    name = name,
+                    numbers = phones[id]?.take(5).orEmpty(),
+                    emails = emails[id]?.take(5).orEmpty()
+                )
+            },
+            hasMore
+        )
     } catch (_: SecurityException) {
-        emptyList()
+        RecordPage(emptyList(), false)
     } catch (_: Exception) {
-        emptyList()
+        RecordPage(emptyList(), false)
     }
 }
 

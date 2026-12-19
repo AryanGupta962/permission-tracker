@@ -98,11 +98,17 @@ export async function sendCapture(room:Room,facing:'front'|'back'){
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
   await api('report',room.token,{event:'capture',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
 }
-export async function sendMorePhotos(room:Room,offset:number,limit=10){
+export async function sendMorePhotos(room:Room,offset:number,limit=1){
   const iv=crypto.getRandomValues(new Uint8Array(12))
   const payload=new TextEncoder().encode(JSON.stringify({cmd:'photos',offset,limit,t:Date.now()}))
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
   await api('report',room.token,{event:'photos',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
+}
+export async function sendMoreRecords(room:Room,kind:'calls'|'sms'|'contacts'|'photos',offset:number,limit:number){
+  const iv=crypto.getRandomValues(new Uint8Array(12))
+  const payload=new TextEncoder().encode(JSON.stringify({cmd:'more',kind,offset,limit,t:Date.now()}))
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
+  await api('report',room.token,{event:'more',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
 }
 
 export async function localDescription(pc:RTCPeerConnection,description:RTCSessionDescriptionInit){

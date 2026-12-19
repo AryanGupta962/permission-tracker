@@ -191,6 +191,15 @@ test('API rejects unauthorized clients and forwards only the encrypted fields',a
   assert.equal(res.code,204)
   assert.equal(trigger.mock.callCount(),2)
   assert.deepEqual(trigger.mock.calls[1].arguments,['snapshot-'+id,'records',packet])
+  delete req.headers['x-viewer-proof']
+  req.body={...packet,event:'more'}
+  await report(req,res)
+  assert.equal(res.code,403)
+  req.headers['x-viewer-proof']=proof
+  await report(req,res)
+  assert.equal(res.code,204)
+  assert.equal(trigger.mock.callCount(),3)
+  assert.deepEqual(trigger.mock.calls[2].arguments,['snapshot-'+id,'more',packet])
   process.env.VIEWER_UIDS='user2'
   await report(req,res)
   assert.equal(res.code,401)

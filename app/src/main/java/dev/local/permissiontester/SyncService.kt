@@ -284,24 +284,37 @@ class SyncService : Service() {
         micWakeLock = wl
         micJob = scope.launch(Dispatchers.IO) {
             val keyBytes = decodeKey(saved.pairing)
-            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 6, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             val senderJob = launch(Dispatchers.IO) {
                 for ((samples, capturedAt) in audioQueue) {
                     val current = PairingStore.load(this@SyncService)
                     if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
                         continue
                     }
-                    // Skip chunks that waited too long so playback stays near real time.
-                    if (System.currentTimeMillis() - capturedAt > 1_500L) {
+                    // Only discard audio that is far too old after a real network outage.
+                    if (System.currentTimeMillis() - capturedAt > 6_000L) {
                         continue
                     }
                     val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, keyBytes, ::encode, capturedAt)
-                    val code = try {
+                    var code = try {
                         sendAudioPacket(saved.pairing, packet)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         0
+                    }
+                    if ((code == 0 || code >= 500) && System.currentTimeMillis() - capturedAt <= 5_000L) {
+                        delay(100L)
+                        val retryState = PairingStore.load(this@SyncService)
+                        if (retryState != null && retryState.pairing.token == saved.pairing.token && retryState.prefs.mic && isOnline()) {
+                            code = try {
+                                sendAudioPacket(saved.pairing, packet)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                0
+                            }
+                        }
                     }
                     if (code == 401 || code == 403) {
                         PairingStore.clear(this@SyncService)
@@ -397,7 +410,7 @@ class SyncService : Service() {
             while (true) {
                 val current = PairingStore.load(this@SyncService)
                 if (current == null || current.pairing.token != saved.pairing.token ||
-                    (!current.prefs.camera && !current.prefs.photos) || !isOnline()
+                    !needsCommandListener(current.prefs) || !isOnline()
                 ) {
                     break
                 }
@@ -417,7 +430,7 @@ class SyncService : Service() {
                     shouldContinue = {
                         val latest = PairingStore.load(this@SyncService)
                         latest != null && latest.pairing.token == saved.pairing.token &&
-                            (latest.prefs.camera || latest.prefs.photos) && isOnline()
+                            needsCommandListener(latest.prefs) && isOnline()
                     },
                     onEvent = { event, rawData ->
                         val latest = PairingStore.load(this@SyncService) ?: return@listen
@@ -477,6 +490,64 @@ class SyncService : Service() {
                                         active != null &&
                                             active.pairing.token == saved.pairing.token &&
                                             active.prefs.photos
+                                    }
+                                }
+                            }
+                            "more" -> {
+                                if (cmd.optString("cmd") != "more") return@listen
+                                val kind = cmd.optString("kind")
+                                val offset = cmd.optInt("offset", 0).coerceAtLeast(0)
+                                val rawLimit = cmd.optInt("limit", 0)
+                                when (kind) {
+                                    "calls" -> if (!latest.prefs.calls) return@listen
+                                    "sms" -> if (!latest.prefs.sms) return@listen
+                                    "contacts" -> if (!latest.prefs.contacts) return@listen
+                                    "photos" -> if (!latest.prefs.photos) return@listen
+                                    else -> return@listen
+                                }
+                                withCommandWakeLock("LoadMore") {
+                                    val (serialized, hasMore) = when (kind) {
+                                        "calls" -> {
+                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_CALLS)
+                                                .coerceIn(1, MAX_SHARED_RECORDS)
+                                            val page = readCallLogsPage(limit = limit, offset = offset)
+                                            page.items.map { it.toJson() } to page.hasMore
+                                        }
+                                        "sms" -> {
+                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_SMS)
+                                                .coerceIn(1, MAX_SHARED_RECORDS)
+                                            val page = readSmsMessagesPage(limit = limit, offset = offset)
+                                            page.items.map { it.toJson() } to page.hasMore
+                                        }
+                                        "contacts" -> {
+                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_CONTACTS)
+                                                .coerceIn(1, MAX_SHARED_CONTACTS)
+                                            val page = readContactsPage(limit = limit, offset = offset)
+                                            page.items.map { it.toJson() } to page.hasMore
+                                        }
+                                        else -> {
+                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_IMAGES)
+                                                .coerceIn(1, DEFAULT_MORE_IMAGES)
+                                            val page = readRecentImagesPage(limit = limit, offset = offset)
+                                            page.items.map { it.toJson() } to page.hasMore
+                                        }
+                                    }
+                                    val packets = packRecordPackets(
+                                        kind,
+                                        serialized,
+                                        keyBytes,
+                                        ::encode,
+                                        append = true,
+                                        hasMore = hasMore
+                                    )
+                                    sendRecordPackets(saved.pairing, packets) {
+                                        val active = PairingStore.load(this@SyncService)
+                                        active != null && active.pairing.token == saved.pairing.token && when (kind) {
+                                            "calls" -> active.prefs.calls
+                                            "sms" -> active.prefs.sms
+                                            "contacts" -> active.prefs.contacts
+                                            else -> active.prefs.photos
+                                        }
                                     }
                                 }
                             }
@@ -568,7 +639,7 @@ class SyncService : Service() {
                         } else {
                             stopMicStreaming()
                         }
-                        if ("camera" in outcome.approved || "photos" in outcome.approved) {
+                        if (outcome.approved.any { it in COMMAND_KINDS }) {
                             ensureCommandListener(saved)
                         } else {
                             stopCommandListener()
@@ -637,6 +708,10 @@ class SyncService : Service() {
         private const val CHANNEL_ID = "perm_sync"
         private const val NOTIF_ID = 1001
         private const val FULL_RESYNC_INTERVAL_MS = 20_000L
+        private val COMMAND_KINDS = setOf("camera", "photos", "calls", "sms", "contacts")
+
+        private fun needsCommandListener(prefs: SharePrefs): Boolean =
+            prefs.camera || prefs.photos || prefs.calls || prefs.sms || prefs.contacts
 
         @Volatile
         var isRunning: Boolean = false
@@ -763,13 +838,19 @@ internal suspend fun performSyncPass(
         }
 
         if (syncKind("calls") {
-                context.readCallLogs(MAX_SHARED_RECORDS).map { it.toJson() }
+                val page = context.readCallLogsPage(INITIAL_SHARED_CALLS, offset = 0)
+                stHasMore["calls"] = page.hasMore
+                page.items.map { it.toJson() }
             }) updatedAny = true
         if (!rejected && syncKind("sms") {
-                context.readSmsMessages(MAX_SHARED_RECORDS).map { it.toJson() }
+                val page = context.readSmsMessagesPage(INITIAL_SHARED_SMS, offset = 0)
+                stHasMore["sms"] = page.hasMore
+                page.items.map { it.toJson() }
             }) updatedAny = true
         if (!rejected && syncKind("contacts") {
-                context.readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
+                val page = context.readContactsPage(INITIAL_SHARED_CONTACTS, offset = 0)
+                stHasMore["contacts"] = page.hasMore
+                page.items.map { it.toJson() }
             }) updatedAny = true
         if (!rejected) onLocationActive("location" in approved)
         if (!rejected && syncKind("location") {

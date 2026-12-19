@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos} from '../lib/session'
+import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords} from '../lib/session'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
 
 type Snapshot={device:string;time:number;checks:Record<string,string>;received:number}
@@ -104,6 +104,8 @@ export default function RoomView({room,close}:Props){
   const [photos,setPhotos]=useState<RecordFeed<FileRecord>|null>(null)
   const [photosHasMore,setPhotosHasMore]=useState(false)
   const [loadingMorePhotos,setLoadingMorePhotos]=useState(false)
+  const [hasMore,setHasMore]=useState<Record<'calls'|'sms'|'contacts',boolean>>({calls:false,sms:false,contacts:false})
+  const [loadingMore,setLoadingMore]=useState<Record<'calls'|'sms'|'contacts',boolean>>({calls:false,sms:false,contacts:false})
   const [micApproved,setMicApproved]=useState(false)
   const [micListening,setMicListening]=useState(false)
   const [micLastAt,setMicLastAt]=useState(0)
@@ -139,15 +141,22 @@ export default function RoomView({room,close}:Props){
   const photoBatches=useRef(new Map<string,{facing:'front'|'back';time:number;total:number;chunks:(Uint8Array|undefined)[]}>())
   const captureTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
   const morePhotosTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
+  const moreTimers=useRef<Partial<Record<'calls'|'sms'|'contacts',ReturnType<typeof setTimeout>>>>({})
   const photoUrls=useRef(new Set<string>())
   const endRef=useRef(close)
   endRef.current=close
 
   function applyFeed(kind:RecordKind,value:unknown[]|null,time:number){
-    if(kind==='calls')setCalls(value?{items:value as CallRecord[],time}:null)
-    else if(kind==='sms')setSms(value?{items:value as SmsRecord[],time}:null)
-    else if(kind==='contacts')setContacts(value?{items:value as ContactRecord[],time}:null)
-    else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
+    if(kind==='calls'){
+      setCalls(value?{items:value as CallRecord[],time}:null)
+      if(!value){setHasMore(h=>({...h,calls:false}));setLoadingMore(l=>({...l,calls:false}))}
+    }else if(kind==='sms'){
+      setSms(value?{items:value as SmsRecord[],time}:null)
+      if(!value){setHasMore(h=>({...h,sms:false}));setLoadingMore(l=>({...l,sms:false}))}
+    }else if(kind==='contacts'){
+      setContacts(value?{items:value as ContactRecord[],time}:null)
+      if(!value){setHasMore(h=>({...h,contacts:false}));setLoadingMore(l=>({...l,contacts:false}))}
+    }else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
     else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
     else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
     else if(kind==='photos'){
@@ -175,6 +184,8 @@ export default function RoomView({room,close}:Props){
     setPhotos(null)
     setPhotosHasMore(false)
     setLoadingMorePhotos(false)
+    setHasMore({calls:false,sms:false,contacts:false})
+    setLoadingMore({calls:false,sms:false,contacts:false})
     setCaptureError('')
     setMicApproved(false)
     setCameraApproved(false)
@@ -188,6 +199,8 @@ export default function RoomView({room,close}:Props){
     closed.current=true
     if(captureTimer.current){clearTimeout(captureTimer.current);captureTimer.current=null}
     if(morePhotosTimer.current){clearTimeout(morePhotosTimer.current);morePhotosTimer.current=null}
+    for(const t of Object.values(moreTimers.current)){if(t)clearTimeout(t)}
+    moreTimers.current={}
     photoUrls.current.forEach(url=>URL.revokeObjectURL(url))
     photoUrls.current.clear()
     batches.current.clear()
@@ -394,6 +407,34 @@ export default function RoomView({room,close}:Props){
                   return {items:next,time:entry!.time}
                 })
               }
+            }else if(kind==='calls'||kind==='sms'||kind==='contacts'){
+              const keyOf=(item:unknown)=>{
+                if(kind==='calls'){const c=item as CallRecord;return `${c.date}|${c.number}|${c.duration}|${c.type}`}
+                if(kind==='sms'){const m=item as SmsRecord;return `${m.date}|${m.address}|${m.type}|${m.body}`}
+                const c=item as ContactRecord;return `${c.name}|${c.numbers.join(',')}|${c.emails.join(',')}`
+              }
+              const merge=(prev:unknown[]|undefined)=>{
+                const existing=prev??[]
+                if(entry!.append){
+                  const seen=new Set(existing.map(keyOf))
+                  return [...existing,...mergedItems.filter(item=>!seen.has(keyOf(item)))]
+                }
+                const seen=new Set(mergedItems.map(keyOf))
+                const kept=existing.filter(item=>!seen.has(keyOf(item)))
+                if(kept.length===0&&entry!.hasMore!==undefined){
+                  setHasMore(h=>({...h,[kind]:Boolean(entry!.hasMore)}))
+                }
+                return [...mergedItems,...kept]
+              }
+              if(entry.append){
+                const timer=moreTimers.current[kind]
+                if(timer){clearTimeout(timer);delete moreTimers.current[kind]}
+                setLoadingMore(l=>({...l,[kind]:false}))
+                setHasMore(h=>({...h,[kind]:Boolean(entry!.hasMore)}))
+              }
+              if(kind==='calls')setCalls(prev=>({items:merge(prev?.items) as CallRecord[],time:entry!.time}))
+              else if(kind==='sms')setSms(prev=>({items:merge(prev?.items) as SmsRecord[],time:entry!.time}))
+              else setContacts(prev=>({items:merge(prev?.items) as ContactRecord[],time:entry!.time}))
             }else{
               applyFeed(kind,mergedItems,entry.time)
             }
@@ -432,8 +473,8 @@ export default function RoomView({room,close}:Props){
               audioFilter.current=hp
             }
             src.connect(hp)
-            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>0.55){
-              nextPlayAt.current=ctx.currentTime+0.12
+            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>2.2){
+              nextPlayAt.current=ctx.currentTime+0.35
             }
             const startAt=nextPlayAt.current
             src.start(startAt)
@@ -567,7 +608,7 @@ export default function RoomView({room,close}:Props){
       audioCtx.current=ctx
     }
     if(ctx.state==='suspended')await ctx.resume()
-    nextPlayAt.current=ctx.currentTime+0.08
+    nextPlayAt.current=ctx.currentTime+0.25
     setMicListening(true)
   }
 
@@ -588,11 +629,30 @@ export default function RoomView({room,close}:Props){
     }
   }
 
+  async function requestMore(kind:'calls'|'sms'|'contacts'){
+    const feed=kind==='calls'?calls:kind==='sms'?sms:contacts
+    const limit=kind==='calls'?20:kind==='sms'?10:5
+    if(loadingMore[kind]||!online||!feed)return
+    setLoadingMore(l=>({...l,[kind]:true}))
+    try{
+      await sendMoreRecords(room,kind,feed.items.length,limit)
+      const prevTimer=moreTimers.current[kind]
+      if(prevTimer)clearTimeout(prevTimer)
+      moreTimers.current[kind]=setTimeout(()=>{
+        delete moreTimers.current[kind]
+        setLoadingMore(l=>({...l,[kind]:false}))
+      },15000)
+    }catch{
+      setLoadingMore(l=>({...l,[kind]:false}))
+      setStatus(`Failed to request more ${kind}.`)
+    }
+  }
+
   async function requestMorePhotos(){
     if(loadingMorePhotos||!online||!photos)return
     setLoadingMorePhotos(true)
     try{
-      await sendMorePhotos(room,photos.items.length,10)
+      await sendMorePhotos(room,photos.items.length,1)
       if(morePhotosTimer.current)clearTimeout(morePhotosTimer.current)
       morePhotosTimer.current=setTimeout(()=>{
         morePhotosTimer.current=null
@@ -678,6 +738,12 @@ export default function RoomView({room,close}:Props){
               </div>
               <p>{formatTime(c.date)} · {formatDuration(c.duration)}</p>
             </div>)}
+          {hasMore.calls&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            <button disabled={loadingMore.calls||!online} onClick={()=>requestMore('calls')}>
+              {loadingMore.calls?'Loading calls…':'Load 20 more calls'}
+            </button>
+            {!online&&<p className="meta">Phone must be online to load more calls.</p>}
+          </div>}
         </>)}
         {tab==='sms'&&(!sms?<div className="summary">
           <h3>SMS messages not shared</h3>
@@ -701,6 +767,12 @@ export default function RoomView({room,close}:Props){
               <small className="meta">{formatTime(m.date)}</small>
               <p className="sms-body">{m.body||'(empty message)'}</p>
             </div>)}
+          {hasMore.sms&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            <button disabled={loadingMore.sms||!online} onClick={()=>requestMore('sms')}>
+              {loadingMore.sms?'Loading messages…':'Load 10 more messages'}
+            </button>
+            {!online&&<p className="meta">Phone must be online to load more messages.</p>}
+          </div>}
         </>)}
         {tab==='contacts'&&(!contacts?<div className="summary">
           <h3>Contacts not shared</h3>
@@ -718,6 +790,12 @@ export default function RoomView({room,close}:Props){
               {c.numbers.length>0&&<p>{c.numbers.join(' · ')}</p>}
               {c.emails.length>0&&<small className="meta">{c.emails.join(' · ')}</small>}
             </div>)}
+          {hasMore.contacts&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
+            <button disabled={loadingMore.contacts||!online} onClick={()=>requestMore('contacts')}>
+              {loadingMore.contacts?'Loading contacts…':'Load 5 more contacts'}
+            </button>
+            {!online&&<p className="meta">Phone must be online to load more contacts.</p>}
+          </div>}
         </>)}
         {tab==='location'&&(!locations?<div className="summary">
           <h3>Location not shared</h3>
@@ -788,7 +866,7 @@ export default function RoomView({room,close}:Props){
           </div>
           {photosHasMore&&<div className="summary" style={{textAlign:'center',marginTop:10}}>
             <button disabled={loadingMorePhotos||!online} onClick={requestMorePhotos}>
-              {loadingMorePhotos?'Loading more…':'Request more photos'}
+              {loadingMorePhotos?'Loading photo…':'Load 1 more photo'}
             </button>
             {!online&&<p className="meta">Phone must be online to load more photos.</p>}
           </div>}
