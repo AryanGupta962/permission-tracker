@@ -14,7 +14,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
 internal const val AUDIO_SAMPLE_RATE = 16000
-internal const val AUDIO_CHUNK_SAMPLES = 8000 // 0.5s at 16kHz
+internal const val AUDIO_CHUNK_SAMPLES = 4000 // 0.25s at 16kHz for lower latency
 
 private val IMA_INDEX_TABLE = intArrayOf(
     -1, -1, -1, -1, 2, 4, 6, 8,

@@ -284,14 +284,18 @@ class SyncService : Service() {
         micWakeLock = wl
         micJob = scope.launch(Dispatchers.IO) {
             val keyBytes = decodeKey(saved.pairing)
-            val audioQueue = Channel<ShortArray>(capacity = 10, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             val senderJob = launch(Dispatchers.IO) {
-                for (samples in audioQueue) {
+                for ((samples, capturedAt) in audioQueue) {
                     val current = PairingStore.load(this@SyncService)
                     if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
                         continue
                     }
-                    val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, keyBytes, ::encode)
+                    // Skip chunks that waited too long so playback stays near real time.
+                    if (System.currentTimeMillis() - capturedAt > 1_500L) {
+                        continue
+                    }
+                    val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, keyBytes, ::encode, capturedAt)
                     val code = try {
                         sendAudioPacket(saved.pairing, packet)
                     } catch (e: CancellationException) {
@@ -319,7 +323,7 @@ class SyncService : Service() {
                             latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.mic && isOnline()
                         },
                         onChunk = { samples, count ->
-                            audioQueue.trySend(samples.copyOf(count))
+                            audioQueue.trySend(samples.copyOf(count) to System.currentTimeMillis())
                         }
                     )
                     delay(2_000L)

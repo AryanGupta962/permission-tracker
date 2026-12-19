@@ -85,15 +85,21 @@ internal fun relayConfigFor(pair: Pairing): RelayConfig {
     )
 }
 
-private fun postPacket(pair: Pairing, iv: String, data: String, event: String? = null): Int {
+private fun postPacket(
+    pair: Pairing,
+    iv: String,
+    data: String,
+    event: String? = null,
+    timeoutMs: Int = 5000
+): Int {
     val packet = JSONObject().put("iv", iv).put("data", data)
     if (event != null) packet.put("event", event)
     val connection = URL("https://${pair.host}/api/report").openConnection() as HttpsURLConnection
     return try {
         connection.instanceFollowRedirects = false
         connection.useCaches = false
-        connection.connectTimeout = 5000
-        connection.readTimeout = 5000
+        connection.connectTimeout = timeoutMs
+        connection.readTimeout = timeoutMs
         connection.doOutput = true
         connection.requestMethod = "POST"
         connection.setRequestProperty("Authorization", "Bearer ${pair.token}")
@@ -127,7 +133,7 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
 }
 
 internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
-    postPacket(pair, packet.iv, packet.data, "audio")
+    postPacket(pair, packet.iv, packet.data, "audio", timeoutMs = 3000)
 
 internal fun sendPhotoErrorPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "photo")

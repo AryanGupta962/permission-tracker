@@ -124,6 +124,7 @@ export default function RoomView({room,close}:Props){
   const data=useRef<RTCDataChannel|null>(null)
   const tracks=useRef(new Map<Kind,MediaStreamTrack>())
   const audioCtx=useRef<AudioContext|null>(null)
+  const audioFilter=useRef<BiquadFilterNode|null>(null)
   const nextPlayAt=useRef(0)
   const lastAudioTime=useRef(0)
   const micListeningRef=useRef(false)
@@ -194,6 +195,8 @@ export default function RoomView({room,close}:Props){
     tracks.current.forEach(track=>track.stop())
     tracks.current.clear()
     micListeningRef.current=false
+    audioFilter.current?.disconnect()
+    audioFilter.current=null
     audioCtx.current?.close().catch(()=>{})
     audioCtx.current=null
     data.current?.close()
@@ -420,13 +423,17 @@ export default function RoomView({room,close}:Props){
             buf.getChannelData(0).set(samples)
             const src=ctx.createBufferSource()
             src.buffer=buf
-            const hp=ctx.createBiquadFilter()
-            hp.type='highpass'
-            hp.frequency.value=100
+            let hp=audioFilter.current
+            if(!hp||hp.context!==ctx){
+              hp=ctx.createBiquadFilter()
+              hp.type='highpass'
+              hp.frequency.value=100
+              hp.connect(ctx.destination)
+              audioFilter.current=hp
+            }
             src.connect(hp)
-            hp.connect(ctx.destination)
-            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>1.5){
-              nextPlayAt.current=ctx.currentTime+0.25
+            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>0.55){
+              nextPlayAt.current=ctx.currentTime+0.12
             }
             const startAt=nextPlayAt.current
             src.start(startAt)
@@ -553,9 +560,14 @@ export default function RoomView({room,close}:Props){
     }
     const Ctx=window.AudioContext||(window as unknown as {webkitAudioContext:typeof AudioContext}).webkitAudioContext
     if(!Ctx){setStatus('Audio playback is not supported in this browser.');return}
-    const ctx=audioCtx.current??(audioCtx.current=new Ctx())
+    let ctx=audioCtx.current
+    if(!ctx){
+      try{ctx=new Ctx({latencyHint:'interactive'})}
+      catch{ctx=new Ctx()}
+      audioCtx.current=ctx
+    }
     if(ctx.state==='suspended')await ctx.resume()
-    nextPlayAt.current=ctx.currentTime+0.05
+    nextPlayAt.current=ctx.currentTime+0.08
     setMicListening(true)
   }
 
