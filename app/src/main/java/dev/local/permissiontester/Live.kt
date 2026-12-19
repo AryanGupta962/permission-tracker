@@ -2,6 +2,9 @@ package dev.local.permissiontester
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
@@ -397,6 +400,27 @@ fun LivePanel(
                 )
                 if (anySelected) {
                     OutlinedButton({ SyncService.syncNow(context) }) { Text("Sync selected data now") }
+                }
+                val ignoringBattery = remember(active) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        context.getSystemService(PowerManager::class.java)
+                            ?.isIgnoringBatteryOptimizations(context.packageName) == true
+                    } else true
+                }
+                if (!ignoringBattery) {
+                    OutlinedButton({
+                        val intent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                        }
+                    }) { Text("Allow unrestricted background sync") }
                 }
                 if (recordStatus.isNotBlank()) {
                     Text(recordStatus, style = MaterialTheme.typography.bodySmall)

@@ -101,6 +101,7 @@ class SyncService : Service() {
     }
 
     private fun stopSelfAndCleanup() {
+        isRunning = false
         stopMicStreaming()
         LocationTracker.stop(this)
         unregisterConnectivity()
@@ -256,190 +257,99 @@ class SyncService : Service() {
 
     private fun ensureLoopRunning() {
         if (syncJob?.isActive == true) return
+        isRunning = true
         syncJob = scope.launch {
             val states = mutableMapOf<String, ResourceSyncState>()
             var lastFullRecordSync = 0L
             var wasOffline = false
 
-            while (true) {
-                val saved = PairingStore.load(this@SyncService)
-                if (saved == null) {
-                    withContext(Dispatchers.Main) { stopSelfAndCleanup() }
-                    break
-                }
-                val session = saved.pairing
-                if (!session.permanent && System.currentTimeMillis() >= session.expiry) {
-                    PairingStore.clear(this@SyncService)
-                    withContext(Dispatchers.Main) { stopSelfAndCleanup() }
-                    break
-                }
-
-                if (!isOnline()) {
-                    wasOffline = true
-                    stopMicStreaming()
-                    PairingStore.updateUiState {
-                        it.copy(
-                            connected = true,
-                            online = false,
-                            status = "Offline • will sync automatically when back online"
-                        )
+            try {
+                while (true) {
+                    val saved = PairingStore.load(this@SyncService)
+                    if (saved == null) {
+                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                        break
                     }
-                    withTimeoutOrNull(15_000L) { wakeSignal.receive() }
-                    continue
-                }
-
-                val now = System.currentTimeMillis()
-                val forceSync = wasOffline || (now - lastFullRecordSync >= FULL_RESYNC_INTERVAL_MS)
-                wasOffline = false
-
-                val fileUri = saved.fileUri?.let(Uri::parse)
-                val mediaUri = saved.mediaUri?.let(Uri::parse)
-                val results = collectPermissionResults(this@SyncService, fileUri, mediaUri)
-
-                val approved = saved.prefs.approvedKinds(results)
-                val snapCode = try {
-                    withContext(Dispatchers.IO) { sendSnapshot(session, results, approved) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    0
-                }
-
-                if (snapCode == 401 || snapCode == 403) {
-                    PairingStore.clear(this@SyncService)
-                    withContext(Dispatchers.Main) { stopSelfAndCleanup() }
-                    break
-                }
-
-                val snapStatus = if (snapCode == 204) {
-                    "Connected • live sync active when online"
-                } else {
-                    "Delivery failed • retrying automatically"
-                }
-
-                var updatedAny = false
-                if (snapCode == 204) {
-                    val keyBytes = decodeKey(session)
-                    val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
-                    val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
-
-                    suspend fun syncKind(kind: String, loader: () -> List<String>): Boolean {
-                        if (PairingStore.load(this@SyncService) != saved) return false
-                        val st = states.getOrPut(kind) { ResourceSyncState() }
-                        if (kind in approved) {
-                            val serialized = withContext(Dispatchers.IO) { loader() }
-                            val digest = serialized.joinToString("\n")
-                            if (forceSync || !st.onDashboard || digest != st.lastDigest) {
-                                val packets = withContext(Dispatchers.IO) {
-                                    packRecordPackets(kind, serialized, keyBytes, ::encode)
-                                }
-                                val code = try {
-                                    sendRecordPackets(session, packets) { PairingStore.load(this@SyncService) == saved }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (_: Exception) {
-                                    0
-                                }
-                                if (code == 204) {
-                                    st.onDashboard = true
-                                    st.lastDigest = digest
-                                    st.count = serialized.size
-                                    return true
-                                } else if (code == 401 || code == 403) {
-                                    throw CancellationException("Session rejected")
-                                }
-                            }
-                        } else if (st.onDashboard) {
-                            val packets = withContext(Dispatchers.IO) {
-                                packRecordPackets(kind, emptyList(), keyBytes, ::encode, cleared = true)
-                            }
-                            val code = try {
-                                sendRecordPackets(session, packets) { PairingStore.load(this@SyncService) == saved }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                0
-                            }
-                            if (code == 204) {
-                                st.onDashboard = false
-                                st.lastDigest = null
-                                st.count = null
-                                return true
-                            } else if (code == 401 || code == 403) {
-                                throw CancellationException("Session rejected")
-                            }
-                        }
-                        return false
+                    val session = saved.pairing
+                    if (!session.permanent && System.currentTimeMillis() >= session.expiry) {
+                        PairingStore.clear(this@SyncService)
+                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                        break
                     }
 
-                    try {
-                        if (syncKind("calls") {
-                                readCallLogs(MAX_SHARED_RECORDS).map { it.toJson() }
-                            }) updatedAny = true
-                        if (syncKind("sms") {
-                                readSmsMessages(MAX_SHARED_RECORDS).map { it.toJson() }
-                            }) updatedAny = true
-                        if (syncKind("contacts") {
-                                readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
-                            }) updatedAny = true
-                        if ("location" in approved) {
-                            LocationTracker.start(this@SyncService) { wakeSignal.trySend(true) }
-                        } else {
-                            LocationTracker.stop(this@SyncService)
+                    if (!isOnline()) {
+                        wasOffline = true
+                        stopMicStreaming()
+                        PairingStore.updateUiState {
+                            it.copy(
+                                connected = true,
+                                online = false,
+                                status = "Offline • will sync automatically when back online"
+                            )
                         }
-                        if (syncKind("location") {
-                                readLastLocation().map { it.toJson() }
-                            }) updatedAny = true
-                        if (syncKind("notifications") {
-                                readNotifications(MAX_SHARED_NOTIFICATIONS).map { it.toJson() }
-                            }) updatedAny = true
-                        if (syncKind("files") {
-                                readSelectedFiles(
-                                    if (fileGranted) fileUri else null,
-                                    if (mediaGranted) mediaUri else null
-                                ).map { it.toJson() }
-                            }) updatedAny = true
-                        if ("mic" in approved) {
+                        withTimeoutOrNull(15_000L) { wakeSignal.receive() }
+                        continue
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val forceSync = wasOffline || (now - lastFullRecordSync >= FULL_RESYNC_INTERVAL_MS)
+                    wasOffline = false
+
+                    val outcome = performSyncPass(
+                        context = this@SyncService,
+                        saved = saved,
+                        states = states,
+                        forceSync = forceSync,
+                        onLocationActive = { active ->
+                            if (active) LocationTracker.start(this@SyncService) { wakeSignal.trySend(true) }
+                            else LocationTracker.stop(this@SyncService)
+                        }
+                    )
+
+                    if (outcome.rejected) {
+                        PairingStore.clear(this@SyncService)
+                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
+                        break
+                    }
+
+                    if (outcome.snapCode == 204) {
+                        if ("mic" in outcome.approved) {
                             ensureMicStreaming(saved)
                         } else {
                             stopMicStreaming()
                         }
                         if (forceSync) lastFullRecordSync = System.currentTimeMillis()
-                    } catch (e: CancellationException) {
-                        if (e.message == "Session rejected") {
-                            PairingStore.clear(this@SyncService)
-                            withContext(Dispatchers.Main) { stopSelfAndCleanup() }
-                            break
+                    }
+
+                    val counts = mutableMapOf<String, Int>()
+                    states.forEach { (k, st) -> if (st.onDashboard) counts[k] = st.count ?: 0 }
+                    val recStatus = if (outcome.updatedAny) {
+                        if (counts.isEmpty()) "All shared resource feeds cleared from dashboard"
+                        else "Synced: " + counts.entries.joinToString(" • ") { (k, c) ->
+                            "${k.replaceFirstChar { it.uppercase() }} ($c)"
                         }
-                        throw e
+                    } else {
+                        PairingStore.uiState.value.recordStatus
+                    }
+
+                    PairingStore.updateUiState {
+                        it.copy(
+                            connected = true,
+                            online = outcome.snapCode == 204,
+                            status = if (outcome.snapCode == 204) "Connected • live sync active when online"
+                            else "Delivery failed • retrying automatically",
+                            recordStatus = recStatus,
+                            counts = counts
+                        )
+                    }
+
+                    val triggered = withTimeoutOrNull(10_000L) { wakeSignal.receive() }
+                    if (triggered == true) {
+                        lastFullRecordSync = 0L
                     }
                 }
-
-                val counts = mutableMapOf<String, Int>()
-                states.forEach { (k, st) -> if (st.onDashboard) counts[k] = st.count ?: 0 }
-                val recStatus = if (updatedAny) {
-                    if (counts.isEmpty()) "All shared resource feeds cleared from dashboard"
-                    else "Synced: " + counts.entries.joinToString(" • ") { (k, c) ->
-                        "${k.replaceFirstChar { it.uppercase() }} ($c)"
-                    }
-                } else {
-                    PairingStore.uiState.value.recordStatus
-                }
-
-                PairingStore.updateUiState {
-                    it.copy(
-                        connected = true,
-                        online = snapCode == 204,
-                        status = snapStatus,
-                        recordStatus = recStatus,
-                        counts = counts
-                    )
-                }
-
-                val triggered = withTimeoutOrNull(10_000L) { wakeSignal.receive() }
-                if (triggered == true) {
-                    lastFullRecordSync = 0L
-                }
+            } finally {
+                isRunning = false
             }
         }
     }
@@ -447,13 +357,15 @@ class SyncService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         stopMicStreaming()
         syncJob?.cancel()
+        SyncJobService.schedule(this)
         PairingStore.updateUiState {
-            it.copy(online = false, status = "Android paused background sync. Open the app to resume.")
+            it.copy(online = false, status = "Background sync paused by Android • JobScheduler will keep syncing.")
         }
         stopSelfAndCleanup()
     }
 
     override fun onDestroy() {
+        isRunning = false
         stopMicStreaming()
         LocationTracker.stop(this)
         unregisterConnectivity()
@@ -469,27 +381,156 @@ class SyncService : Service() {
         private const val NOTIF_ID = 1001
         private const val FULL_RESYNC_INTERVAL_MS = 20_000L
 
-        fun start(context: Context) {
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context): Boolean {
             val intent = Intent(context, SyncService::class.java).setAction(ACTION_START)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.isSuccess
         }
 
-        fun syncNow(context: Context) {
+        fun syncNow(context: Context): Boolean {
             val intent = Intent(context, SyncService::class.java).setAction(ACTION_SYNC_NOW)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.isSuccess
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, SyncService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
+}
+
+internal data class SyncPassOutcome(
+    val rejected: Boolean,
+    val snapCode: Int,
+    val approved: Set<String>,
+    val updatedAny: Boolean
+)
+
+internal suspend fun performSyncPass(
+    context: Context,
+    saved: SavedConnection,
+    states: MutableMap<String, ResourceSyncState>,
+    forceSync: Boolean,
+    onLocationActive: (Boolean) -> Unit = {}
+): SyncPassOutcome {
+    val session = saved.pairing
+    val fileUri = saved.fileUri?.let(Uri::parse)
+    val mediaUri = saved.mediaUri?.let(Uri::parse)
+    val results = collectPermissionResults(context, fileUri, mediaUri)
+    val approved = saved.prefs.approvedKinds(results)
+
+    val snapCode = try {
+        withContext(Dispatchers.IO) { sendSnapshot(session, results, approved) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        0
+    }
+
+    if (snapCode == 401 || snapCode == 403) {
+        return SyncPassOutcome(rejected = true, snapCode = snapCode, approved = approved, updatedAny = false)
+    }
+
+    var updatedAny = false
+    if (snapCode == 204) {
+        val keyBytes = decodeKey(session)
+        val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
+        val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
+
+        suspend fun syncKind(kind: String, loader: () -> List<String>): Boolean {
+            if (PairingStore.load(context) != saved) return false
+            val st = states.getOrPut(kind) { ResourceSyncState() }
+            if (kind in approved) {
+                val serialized = withContext(Dispatchers.IO) { loader() }
+                val digest = serialized.joinToString("\n")
+                if (forceSync || !st.onDashboard || digest != st.lastDigest) {
+                    val packets = withContext(Dispatchers.IO) {
+                        packRecordPackets(kind, serialized, keyBytes, ::encode)
+                    }
+                    val code = try {
+                        sendRecordPackets(session, packets) { PairingStore.load(context) == saved }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        0
+                    }
+                    if (code == 204) {
+                        st.onDashboard = true
+                        st.lastDigest = digest
+                        st.count = serialized.size
+                        return true
+                    } else if (code == 401 || code == 403) {
+                        throw CancellationException("Session rejected")
+                    }
+                }
+            } else if (st.onDashboard) {
+                val packets = withContext(Dispatchers.IO) {
+                    packRecordPackets(kind, emptyList(), keyBytes, ::encode, cleared = true)
+                }
+                val code = try {
+                    sendRecordPackets(session, packets) { PairingStore.load(context) == saved }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    0
+                }
+                if (code == 204) {
+                    st.onDashboard = false
+                    st.lastDigest = null
+                    st.count = null
+                    return true
+                } else if (code == 401 || code == 403) {
+                    throw CancellationException("Session rejected")
+                }
+            }
+            return false
+        }
+
+        try {
+            if (syncKind("calls") {
+                    context.readCallLogs(MAX_SHARED_RECORDS).map { it.toJson() }
+                }) updatedAny = true
+            if (syncKind("sms") {
+                    context.readSmsMessages(MAX_SHARED_RECORDS).map { it.toJson() }
+                }) updatedAny = true
+            if (syncKind("contacts") {
+                    context.readContacts(MAX_SHARED_CONTACTS).map { it.toJson() }
+                }) updatedAny = true
+            onLocationActive("location" in approved)
+            if (syncKind("location") {
+                    context.readLastLocation().map { it.toJson() }
+                }) updatedAny = true
+            if (syncKind("notifications") {
+                    readNotifications(MAX_SHARED_NOTIFICATIONS).map { it.toJson() }
+                }) updatedAny = true
+            if (syncKind("files") {
+                    context.readSelectedFiles(
+                        if (fileGranted) fileUri else null,
+                        if (mediaGranted) mediaUri else null
+                    ).map { it.toJson() }
+                }) updatedAny = true
+        } catch (e: CancellationException) {
+            if (e.message == "Session rejected") {
+                return SyncPassOutcome(rejected = true, snapCode = 401, approved = approved, updatedAny = updatedAny)
+            }
+            throw e
+        }
+    }
+
+    return SyncPassOutcome(rejected = false, snapCode = snapCode, approved = approved, updatedAny = updatedAny)
 }

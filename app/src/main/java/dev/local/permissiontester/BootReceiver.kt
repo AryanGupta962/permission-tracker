@@ -12,8 +12,8 @@ class BootReceiver : BroadcastReceiver() {
             action == ACTION_RESTART_SYNC
         ) {
             if (PairingStore.load(context) != null) {
-                SyncService.start(context)
                 SyncJobService.schedule(context)
+                SyncService.start(context)
             }
         }
     }
