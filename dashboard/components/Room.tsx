@@ -348,8 +348,16 @@ export default function RoomView({room,close}:Props){
             buf.getChannelData(0).set(chunk.samples)
             const src=ctx.createBufferSource()
             src.buffer=buf
-            src.connect(ctx.destination)
-            const startAt=Math.max(ctx.currentTime+0.04,nextPlayAt.current)
+            const hp=ctx.createBiquadFilter()
+            hp.type='highpass'
+            hp.frequency.value=100
+            src.connect(hp)
+            hp.connect(ctx.destination)
+            const minStart=ctx.currentTime+0.12
+            if(nextPlayAt.current<minStart||nextPlayAt.current-ctx.currentTime>1.5){
+              nextPlayAt.current=minStart
+            }
+            const startAt=nextPlayAt.current
             src.start(startAt)
             nextPlayAt.current=startAt+buf.duration
           }
@@ -601,7 +609,7 @@ export default function RoomView({room,close}:Props){
             <strong>{micActive?'● Live microphone stream':'○ Waiting for audio chunks…'}</strong>
             {micLastAt>0&&<small>Last chunk {new Date(micLastAt).toLocaleTimeString()}</small>}
           </div>
-          <p className="meta">End-to-end encrypted background audio (8 kHz IMA ADPCM). Click below to unmute in your browser.</p>
+          <p className="meta">End-to-end encrypted background voice (16 kHz wideband IMA ADPCM). Click below to unmute in your browser.</p>
           <div style={{height:8,background:'#222',borderRadius:4,overflow:'hidden',margin:'10px 0'}}>
             <div style={{width:`${micActive?micLevel:0}%`,height:'100%',background:'#22c55e',transition:'width 150ms ease'}}/>
           </div>

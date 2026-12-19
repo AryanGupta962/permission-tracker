@@ -91,7 +91,7 @@ class RecordsTest {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decoder(packet.iv)))
         val json = cipher.doFinal(decoder(packet.data)).toString(Charsets.UTF_8)
-        assertTrue(json.contains("\"sr\":8000"))
+        assertTrue(json.contains("\"sr\":16000"))
         assertTrue(json.contains("\"n\":8000"))
         assertTrue(json.contains("\"t\":1700000000500"))
     }

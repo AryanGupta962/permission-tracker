@@ -6,13 +6,15 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
-internal const val AUDIO_SAMPLE_RATE = 8000
-internal const val AUDIO_CHUNK_SAMPLES = 8000 // 1.0s at 8kHz
+internal const val AUDIO_SAMPLE_RATE = 16000
+internal const val AUDIO_CHUNK_SAMPLES = 8000 // 0.5s at 16kHz
 
 private val IMA_INDEX_TABLE = intArrayOf(
     -1, -1, -1, -1, 2, 4, 6, 8,
@@ -126,10 +128,10 @@ internal object MicCapture {
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBufferBytes <= 0) return
-        val bufferBytes = maxOf(minBufferBytes, AUDIO_CHUNK_SAMPLES * 2)
+        val bufferBytes = maxOf(minBufferBytes, AUDIO_CHUNK_SAMPLES * 4)
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 AUDIO_SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -144,6 +146,15 @@ internal object MicCapture {
             recorder.release()
             return
         }
+
+        val noiseSuppressor = runCatching {
+            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            else null
+        }.getOrNull()
+        val agc = runCatching {
+            if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = true }
+            else null
+        }.getOrNull()
 
         val chunk = ShortArray(AUDIO_CHUNK_SAMPLES)
         try {
@@ -163,6 +174,8 @@ internal object MicCapture {
                 }
             }
         } finally {
+            runCatching { noiseSuppressor?.release() }
+            runCatching { agc?.release() }
             runCatching { recorder.stop() }
             recorder.release()
         }
