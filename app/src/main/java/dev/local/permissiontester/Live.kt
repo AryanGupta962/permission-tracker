@@ -1,6 +1,5 @@
 package dev.local.permissiontester
 
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
@@ -22,20 +21,28 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
 
-data class Pairing(val host: String, val token: String, val expiry: Long, val key: String)
+data class Pairing(
+    val host: String,
+    val token: String,
+    val expiry: Long,
+    val key: String,
+    val permanent: Boolean = false
+)
 
 fun parsePairing(input: String, now: Long): Pairing? {
     val match = Regex("""https://([a-zA-Z0-9.-]{1,253})/#([a-f0-9]{32})\.([0-9]{13})\.([a-f0-9]{64})\.([A-Za-z0-9_-]{43})""")
         .matchEntire(input.trim()) ?: return null
     val (host, id, expiry, signature, key) = match.destructured
-    if (expiry.toLong() - now !in 1L..960000L) return null
-    return Pairing(host, "$id.$expiry.$signature", expiry.toLong(), key)
+    val expiryLong = expiry.toLong()
+    val permanent = expiryLong == PERMANENT_EXPIRY
+    if (!permanent && expiryLong - now !in 1L..960000L) return null
+    return Pairing(host, "$id.$expiry.$signature", expiryLong, key, permanent)
 }
 
-private fun encode(data: ByteArray) =
+internal fun encode(data: ByteArray) =
     Base64.encodeToString(data, Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE)
 
-private fun decodeKey(pair: Pairing): ByteArray = Base64.decode(pair.key, Base64.URL_SAFE)
+internal fun decodeKey(pair: Pairing): ByteArray = Base64.decode(pair.key, Base64.URL_SAFE)
 
 // The owner explicitly checks the viewer before any device details are sent.
 private fun viewerFor(pair: Pairing): String {
@@ -81,7 +88,7 @@ private fun postPacket(pair: Pairing, iv: String, data: String, event: String? =
     } finally { connection.disconnect() }
 }
 
-private fun sendSnapshot(pair: Pairing, results: List<Result>, stop: Boolean = false): Int {
+internal fun sendSnapshot(pair: Pairing, results: List<Result>, stop: Boolean = false): Int {
     val checks = JSONObject()
     results.forEach { checks.put(it.name, it.status.label) }
     val body = if (stop) "session-ended" else JSONObject().put("checks", checks).put("device", device)
@@ -96,7 +103,7 @@ private fun sendSnapshot(pair: Pairing, results: List<Result>, stop: Boolean = f
     )
 }
 
-private suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>): Int {
+internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>): Int {
     var lastCode = 204
     for ((index, packet) in packets.withIndex()) {
         lastCode = withContext(Dispatchers.IO) {
@@ -133,11 +140,23 @@ private fun ApprovalToggleRow(
     }
 }
 
+internal class ResourceSyncState(
+    var onDashboard: Boolean = false,
+    var lastDigest: String? = null,
+    var count: Int? = null
+)
+
 @Composable
-fun LivePanel(results: List<Result>, active: Boolean) {
+fun LivePanel(
+    results: List<Result>,
+    active: Boolean,
+    fileUri: Uri? = null,
+    mediaUri: Uri? = null
+) {
     val context = LocalContext.current
+    val initialSaved = remember { PairingStore.load(context) }
     var input by remember { mutableStateOf("") }
-    var sharing by remember { mutableStateOf<Pairing?>(null) }
+    var sharing by remember { mutableStateOf<Pairing?>(initialSaved?.pairing) }
     var status by remember { mutableStateOf("") }
     val pair = parsePairing(input, System.currentTimeMillis())
     var viewer by remember(input) { mutableStateOf<String?>(null) }
@@ -145,20 +164,33 @@ fun LivePanel(results: List<Result>, active: Boolean) {
 
     val callGranted = !BuildConfig.BASIC && results.any { it.name == "Call history" && it.status == Status.GRANTED }
     val smsGranted = !BuildConfig.BASIC && results.any { it.name == "SMS" && it.status == Status.GRANTED }
+    val contactsGranted = results.any { it.name == "Contacts" && it.status == Status.GRANTED }
+    val locationGranted = results.any { it.name == "Approximate location" && it.status == Status.GRANTED }
+    val notifGranted = results.any { it.name == "Notification access" && it.status == Status.GRANTED }
+    val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
+    val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
+    val filesGranted = fileGranted || mediaGranted
+    val cameraGranted = results.any { it.name == "Camera" && it.status == Status.GRANTED }
+    val micGranted = results.any { it.name == "Microphone" && it.status == Status.GRANTED }
 
-    var shareCalls by remember { mutableStateOf(false) }
-    var shareSms by remember { mutableStateOf(false) }
-    var callsOnDashboard by remember(sharing) { mutableStateOf(false) }
-    var smsOnDashboard by remember(sharing) { mutableStateOf(false) }
-    var lastCallsPayload by remember(sharing) { mutableStateOf<String?>(null) }
-    var lastSmsPayload by remember(sharing) { mutableStateOf<String?>(null) }
-    var callCount by remember(sharing) { mutableStateOf<Int?>(null) }
-    var smsCount by remember(sharing) { mutableStateOf<Int?>(null) }
-    var recordStatus by remember(sharing) { mutableStateOf("") }
-    var syncNonce by remember(sharing) { mutableIntStateOf(0) }
+    // Any resource granted by the owner defaults to ON so allowed resources sync automatically.
+    var shareCalls by remember { mutableStateOf(initialSaved?.prefs?.calls ?: callGranted) }
+    var shareSms by remember { mutableStateOf(initialSaved?.prefs?.sms ?: smsGranted) }
+    var shareContacts by remember { mutableStateOf(initialSaved?.prefs?.contacts ?: contactsGranted) }
+    var shareLocation by remember { mutableStateOf(initialSaved?.prefs?.location ?: locationGranted) }
+    var shareNotifs by remember { mutableStateOf(initialSaved?.prefs?.notifications ?: notifGranted) }
+    var shareFiles by remember { mutableStateOf(initialSaved?.prefs?.files ?: filesGranted) }
 
-    LaunchedEffect(callGranted) { if (!callGranted) shareCalls = false }
-    LaunchedEffect(smsGranted) { if (!smsGranted) shareSms = false }
+    val syncUiState by PairingStore.uiState.collectAsState()
+    val syncCounts = syncUiState.counts
+    val recordStatus = syncUiState.recordStatus
+
+    LaunchedEffect(callGranted) { if (sharing == null) shareCalls = callGranted }
+    LaunchedEffect(smsGranted) { if (sharing == null) shareSms = smsGranted }
+    LaunchedEffect(contactsGranted) { if (sharing == null) shareContacts = contactsGranted }
+    LaunchedEffect(locationGranted) { if (sharing == null) shareLocation = locationGranted }
+    LaunchedEffect(notifGranted) { if (sharing == null) shareNotifs = notifGranted }
+    LaunchedEffect(filesGranted) { if (sharing == null) shareFiles = filesGranted }
 
     LaunchedEffect(input, verifying) {
         if (!verifying || pair == null) return@LaunchedEffect
@@ -170,135 +202,38 @@ fun LivePanel(results: List<Result>, active: Boolean) {
         finally { verifying = false }
     }
 
-    var approved by remember { mutableStateOf(emptyList<Result>()) }
-    LaunchedEffect(sharing, active, results) {
-        val session = sharing ?: return@LaunchedEffect
-        if (!active || approved != results) {
+    // Keep UI state in sync if background service clears an expired/rejected session.
+    LaunchedEffect(active, syncUiState.connected) {
+        if (sharing != null && PairingStore.load(context) == null) {
             sharing = null
-            shareCalls = false
-            shareSms = false
-            status = "Sharing ended. Review the updated permissions before pairing again."
-            withContext(Dispatchers.IO) { runCatching { sendSnapshot(session, emptyList(), true) } }
-            return@LaunchedEffect
-        }
-        while (System.currentTimeMillis() < session.expiry) {
-            if (approved != results || !active) break
-            val snapshot = approved
-            val code = try { withContext(Dispatchers.IO) { sendSnapshot(session, snapshot) } }
-                catch (e: CancellationException) { throw e }
-                catch (_: Exception) { 0 }
-            if (code == 401 || code == 403) break
-            status = if (code == 204) "Report sent • updates every 10 seconds"
-                else "Delivery failed • retrying in 10 seconds"
-            delay(10000)
-        }
-        sharing = null
-        shareCalls = false
-        shareSms = false
-        status = "Session ended. Create a new pairing link."
-    }
-
-    LaunchedEffect(sharing, active, shareCalls, shareSms, callGranted, smsGranted, syncNonce) {
-        val session = sharing ?: return@LaunchedEffect
-        if (!active) return@LaunchedEffect
-        val keyBytes = decodeKey(session)
-        var forceSync = true
-        while (System.currentTimeMillis() < session.expiry && active) {
-            var updatedAny = false
-            if (shareCalls && callGranted) {
-                val items = withContext(Dispatchers.IO) { context.readCallLogs(MAX_SHARED_RECORDS) }
-                val serialized = items.map { it.toJson() }
-                val digest = serialized.joinToString("\n")
-                if (forceSync || !callsOnDashboard || digest != lastCallsPayload) {
-                    val packets = withContext(Dispatchers.IO) {
-                        packRecordPackets("calls", serialized, keyBytes, ::encode)
-                    }
-                    val code = try { sendRecordPackets(session, packets) }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { 0 }
-                    if (code == 204) {
-                        callsOnDashboard = true
-                        lastCallsPayload = digest
-                        callCount = items.size
-                        updatedAny = true
-                    } else if (code == 401 || code == 403) {
-                        break
-                    } else {
-                        recordStatus = "Call logs sync failed • retrying"
-                    }
-                }
-            } else if (callsOnDashboard) {
-                val packets = withContext(Dispatchers.IO) {
-                    packRecordPackets("calls", emptyList(), keyBytes, ::encode, cleared = true)
-                }
-                val code = try { sendRecordPackets(session, packets) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { 0 }
-                if (code == 204) {
-                    callsOnDashboard = false
-                    lastCallsPayload = null
-                    callCount = null
-                    updatedAny = true
-                }
-            }
-
-            if (shareSms && smsGranted) {
-                val items = withContext(Dispatchers.IO) { context.readSmsMessages(MAX_SHARED_RECORDS) }
-                val serialized = items.map { it.toJson() }
-                val digest = serialized.joinToString("\n")
-                if (forceSync || !smsOnDashboard || digest != lastSmsPayload) {
-                    val packets = withContext(Dispatchers.IO) {
-                        packRecordPackets("sms", serialized, keyBytes, ::encode)
-                    }
-                    val code = try { sendRecordPackets(session, packets) }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { 0 }
-                    if (code == 204) {
-                        smsOnDashboard = true
-                        lastSmsPayload = digest
-                        smsCount = items.size
-                        updatedAny = true
-                    } else if (code == 401 || code == 403) {
-                        break
-                    } else {
-                        recordStatus = "SMS sync failed • retrying"
-                    }
-                }
-            } else if (smsOnDashboard) {
-                val packets = withContext(Dispatchers.IO) {
-                    packRecordPackets("sms", emptyList(), keyBytes, ::encode, cleared = true)
-                }
-                val code = try { sendRecordPackets(session, packets) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { 0 }
-                if (code == 204) {
-                    smsOnDashboard = false
-                    lastSmsPayload = null
-                    smsCount = null
-                    updatedAny = true
-                }
-            }
-
-            if (updatedAny) {
-                val parts = buildList {
-                    if (callsOnDashboard) add("Call logs (${callCount ?: 0})")
-                    if (smsOnDashboard) add("SMS (${smsCount ?: 0})")
-                }
-                recordStatus = if (parts.isEmpty()) "Call logs and SMS cleared from dashboard"
-                    else "Synced: ${parts.joinToString(" • ")}"
-            }
-            forceSync = false
-            if (!shareCalls && !shareSms && !callsOnDashboard && !smsOnDashboard) break
-            delay(10000)
         }
     }
+
+    fun persistPrefsAndSync(
+        calls: Boolean = shareCalls,
+        sms: Boolean = shareSms,
+        contacts: Boolean = shareContacts,
+        location: Boolean = shareLocation,
+        notifs: Boolean = shareNotifs,
+        files: Boolean = shareFiles
+    ) {
+        if (sharing != null) {
+            PairingStore.updatePrefs(
+                context,
+                SharePrefs(calls, sms, contacts, location, notifs, files)
+            )
+            SyncService.syncNow(context)
+        }
+    }
+
+    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles
 
     Surface(shape = MaterialTheme.shapes.large) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Live dashboard", style = MaterialTheme.typography.titleMedium)
             val session = sharing
             if (session == null) {
-                Text("Choose one option. Permission reports include device details, time and the states shown below. Call logs and SMS are only shared if granted and explicitly approved below. Private sessions open in your browser. Verify the site and recipient first.",
+                Text("Once you grant permission for a resource and approve sharing below, the paired dashboard viewer can see everything from those allowed resources (end-to-end encrypted, never stored on the server).",
                     style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(input, { input = it.trim().take(512) }, singleLine = true,
                     label = { Text("Private pairing link") }, visualTransformation = PasswordVisualTransformation(),
@@ -313,97 +248,166 @@ fun LivePanel(results: List<Result>, active: Boolean) {
                         }
                     } else {
                         Text("Verify viewer UID separately before approving: $viewer")
-                        Text(device + "\n" + results.joinToString("\n") { "${it.name} · ${it.status.label}" },
-                            style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                        Text("Allowed resources to share", style = MaterialTheme.typography.titleSmall)
                         if (!BuildConfig.BASIC) {
-                            HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                            Text("Optional private records", style = MaterialTheme.typography.titleSmall)
-                            Text("Up to $MAX_SHARED_RECORDS recent entries are encrypted end-to-end and never stored on the server.",
-                                style = MaterialTheme.typography.bodySmall)
                             ApprovalToggleRow(
-                                title = "Share Call logs (latest $MAX_SHARED_RECORDS)",
-                                subtitle = if (callGranted) "Call history granted • number, contact, type, time, duration"
-                                    else "Grant Call history permission below to enable",
-                                checked = shareCalls,
-                                enabled = callGranted,
+                                title = "Call logs (latest $MAX_SHARED_RECORDS)",
+                                subtitle = if (callGranted) "Granted • number, name, type, time, duration"
+                                    else "Grant Call history permission below",
+                                checked = shareCalls, enabled = callGranted,
                                 onCheckedChange = { shareCalls = it }
                             )
                             ApprovalToggleRow(
-                                title = "Share SMS messages (latest $MAX_SHARED_RECORDS)",
-                                subtitle = if (smsGranted) "SMS granted • sender, type, time, message body"
-                                    else "Grant SMS permission below to enable",
-                                checked = shareSms,
-                                enabled = smsGranted,
+                                title = "SMS messages (latest $MAX_SHARED_RECORDS)",
+                                subtitle = if (smsGranted) "Granted • sender, type, time, message body"
+                                    else "Grant SMS permission below",
+                                checked = shareSms, enabled = smsGranted,
                                 onCheckedChange = { shareSms = it }
                             )
                         }
+                        ApprovalToggleRow(
+                            title = "Contacts (up to $MAX_SHARED_CONTACTS)",
+                            subtitle = if (contactsGranted) "Granted • names, phone numbers, emails"
+                                else "Grant Contacts permission below",
+                            checked = shareContacts, enabled = contactsGranted,
+                            onCheckedChange = { shareContacts = it }
+                        )
+                        ApprovalToggleRow(
+                            title = "Approximate location",
+                            subtitle = if (locationGranted) "Granted • last known coordinates & accuracy"
+                                else "Grant Approximate location permission below",
+                            checked = shareLocation, enabled = locationGranted,
+                            onCheckedChange = { shareLocation = it }
+                        )
+                        ApprovalToggleRow(
+                            title = "Notifications (latest $MAX_SHARED_NOTIFICATIONS)",
+                            subtitle = if (notifGranted) "Granted • active & recent notifications"
+                                else "Grant Notification access below",
+                            checked = shareNotifs, enabled = notifGranted,
+                            onCheckedChange = { shareNotifs = it }
+                        )
+                        ApprovalToggleRow(
+                            title = "Selected File / Photo & Video",
+                            subtitle = if (filesGranted) "Selected • metadata and preview"
+                                else "Choose a file or photo/video below",
+                            checked = shareFiles, enabled = filesGranted,
+                            onCheckedChange = { shareFiles = it }
+                        )
+                        if (cameraGranted || micGranted) {
+                            Text(
+                                "Camera (${if (cameraGranted) "Granted" else "Denied"}) & Microphone (${if (micGranted) "Granted" else "Denied"}) stream live via the browser WebRTC session below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Button({
-                            approved = results
+                            val approvedViewer = viewer ?: return@Button
+                            val prefs = SharePrefs(
+                                calls = shareCalls,
+                                sms = shareSms,
+                                contacts = shareContacts,
+                                location = shareLocation,
+                                notifications = shareNotifs,
+                                files = shareFiles
+                            )
+                            PairingStore.save(
+                                context,
+                                pair,
+                                approvedViewer,
+                                prefs,
+                                fileUri?.toString(),
+                                mediaUri?.toString()
+                            )
+                            SyncService.start(context)
                             sharing = pair
                             input = ""
-                            status = "Connecting…"
+                            status = if (pair.permanent) "Permanent connection approved • syncing whenever online"
+                                else "Connecting…"
                         }) {
-                            Text(if (shareCalls || shareSms) "Approve & share selected data"
-                                else "Share these permission states")
+                            Text(
+                                if (pair.permanent) "Approve & connect permanently"
+                                else if (anySelected) "Approve & share all allowed data"
+                                else "Share permission states only"
+                            )
                         }
                         OutlinedButton({
                             try {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(input)))
                                 input = ""
-                                status = "Complete approval in the browser. End the session there."
+                                status = "Complete approval in the browser for live Camera/Mic. End the session there."
                             } catch (_: android.content.ActivityNotFoundException) {
                                 status = "No compatible browser available."
                             }
-                        }) { Text("Open private session in browser") }
+                        }) { Text("Open live Camera/Mic session in browser") }
                     }
                 }
             } else {
-                Text("Sharing with ${session.host}")
+                Text(
+                    if (session.permanent) "Permanently connected to ${session.host}"
+                    else "Sharing with ${session.host}"
+                )
                 if (!BuildConfig.BASIC) {
                     ApprovalToggleRow(
-                        title = "Share Call logs (latest $MAX_SHARED_RECORDS)",
-                        subtitle = when {
-                            !callGranted -> "Grant Call history permission to enable"
-                            callsOnDashboard -> "Sharing ${callCount ?: 0} entries"
-                            shareCalls -> "Syncing…"
-                            else -> "Off"
-                        },
-                        checked = shareCalls,
-                        enabled = callGranted,
-                        onCheckedChange = { shareCalls = it }
+                        title = "Call logs",
+                        subtitle = if (!callGranted) "Permission not granted"
+                            else syncCounts["calls"]?.let { "Sharing $it entries" } ?: if (shareCalls) "Syncing…" else "Off",
+                        checked = shareCalls, enabled = callGranted,
+                        onCheckedChange = { shareCalls = it; persistPrefsAndSync(calls = it) }
                     )
                     ApprovalToggleRow(
-                        title = "Share SMS messages (latest $MAX_SHARED_RECORDS)",
-                        subtitle = when {
-                            !smsGranted -> "Grant SMS permission to enable"
-                            smsOnDashboard -> "Sharing ${smsCount ?: 0} messages"
-                            shareSms -> "Syncing…"
-                            else -> "Off"
-                        },
-                        checked = shareSms,
-                        enabled = smsGranted,
-                        onCheckedChange = { shareSms = it }
+                        title = "SMS messages",
+                        subtitle = if (!smsGranted) "Permission not granted"
+                            else syncCounts["sms"]?.let { "Sharing $it messages" } ?: if (shareSms) "Syncing…" else "Off",
+                        checked = shareSms, enabled = smsGranted,
+                        onCheckedChange = { shareSms = it; persistPrefsAndSync(sms = it) }
                     )
-                    if (shareCalls || shareSms) {
-                        OutlinedButton({ syncNonce++ }) { Text("Sync Call logs & SMS now") }
-                    }
-                    if (recordStatus.isNotBlank()) {
-                        Text(recordStatus, style = MaterialTheme.typography.bodySmall)
-                    }
+                }
+                ApprovalToggleRow(
+                    title = "Contacts",
+                    subtitle = if (!contactsGranted) "Permission not granted"
+                        else syncCounts["contacts"]?.let { "Sharing $it contacts" } ?: if (shareContacts) "Syncing…" else "Off",
+                    checked = shareContacts, enabled = contactsGranted,
+                    onCheckedChange = { shareContacts = it; persistPrefsAndSync(contacts = it) }
+                )
+                ApprovalToggleRow(
+                    title = "Approximate location",
+                    subtitle = if (!locationGranted) "Permission not granted"
+                        else syncCounts["location"]?.let { if (it > 0) "Sharing last known location" else "No cached location yet" }
+                            ?: if (shareLocation) "Syncing…" else "Off",
+                    checked = shareLocation, enabled = locationGranted,
+                    onCheckedChange = { shareLocation = it; persistPrefsAndSync(location = it) }
+                )
+                ApprovalToggleRow(
+                    title = "Notifications",
+                    subtitle = if (!notifGranted) "Permission not granted"
+                        else syncCounts["notifications"]?.let { "Sharing $it notifications" } ?: if (shareNotifs) "Syncing…" else "Off",
+                    checked = shareNotifs, enabled = notifGranted,
+                    onCheckedChange = { shareNotifs = it; persistPrefsAndSync(notifs = it) }
+                )
+                ApprovalToggleRow(
+                    title = "Selected File / Photo & Video",
+                    subtitle = if (!filesGranted) "Nothing selected"
+                        else syncCounts["files"]?.let { "Sharing $it selected item(s)" } ?: if (shareFiles) "Syncing…" else "Off",
+                    checked = shareFiles, enabled = filesGranted,
+                    onCheckedChange = { shareFiles = it; persistPrefsAndSync(files = it) }
+                )
+                if (anySelected) {
+                    OutlinedButton({ SyncService.syncNow(context) }) { Text("Sync all allowed data now") }
+                }
+                if (recordStatus.isNotBlank()) {
+                    Text(recordStatus, style = MaterialTheme.typography.bodySmall)
                 }
                 Button({
                     sharing = null
-                    shareCalls = false
-                    shareSms = false
-                    status = "Stopped. Offline viewers clear within 25 seconds."
-                    (context as? ComponentActivity)?.lifecycleScope?.launch(Dispatchers.IO) {
-                        runCatching { sendSnapshot(session, emptyList(), true) }
-                    }
+                    status = "Disconnected and stopped."
+                    SyncService.stop(context)
                 }) {
-                    Text("Stop sharing")
+                    Text(if (session.permanent) "Disconnect permanently" else "Stop sharing")
                 }
             }
-            if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall)
+            val displayStatus = syncUiState.status.ifBlank { status }
+            if (displayStatus.isNotBlank()) Text(displayStatus, style = MaterialTheme.typography.bodySmall)
         }
     }
 }

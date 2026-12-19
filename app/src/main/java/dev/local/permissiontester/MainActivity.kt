@@ -48,26 +48,38 @@ class MainActivity : ComponentActivity() {
         if (!it) message("Permission unavailable. You can review access in Settings.")
     }
     private val document = registerForActivityResult(OpenDocument()) {
-        if (it != null) file = it
+        if (it != null) {
+            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            file = it
+            PairingStore.updateMedia(this, file?.toString(), media?.toString())
+            if (PairingStore.load(this) != null) SyncService.syncNow(this)
+        }
         refresh()
     }
     private val photo = registerForActivityResult(PickVisualMedia()) {
-        if (it != null) media = it
+        if (it != null) {
+            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            media = it
+            PairingStore.updateMedia(this, file?.toString(), media?.toString())
+            if (PairingStore.load(this) != null) SyncService.syncNow(this)
+        }
         refresh()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        file = savedInstanceState?.getString("file")?.let(Uri::parse)
-        media = savedInstanceState?.getString("media")?.let(Uri::parse)
+        val saved = PairingStore.load(this)
+        file = savedInstanceState?.getString("file")?.let(Uri::parse) ?: saved?.fileUri?.let(Uri::parse)
+        media = savedInstanceState?.getString("media")?.let(Uri::parse) ?: saved?.mediaUri?.let(Uri::parse)
+        if (saved != null) SyncService.start(this)
         refresh()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
                 primary = Color(0xFF00695B), background = Color(0xFFF3F6F8),
                 surface = Color.White, onSurface = Color(0xFF172F38)
             )) {
-                Dashboard(results, active, ::launchCheck, ::saveReport)
+                Dashboard(results, active, file, media, ::launchCheck, ::saveReport)
                 savedReport?.let { body ->
                     AlertDialog(onDismissRequest = { savedReport = null },
                         title = { Text("Report saved locally") },
@@ -100,7 +112,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refresh() {
-        results = permissions.map { check(it) } + selection(false, file) + selection(true, media) + notificationCheck()
+        results = collectPermissionResults(this, file, media)
     }
 
     private fun launchCheck(action: Action) {
@@ -148,7 +160,14 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Dashboard(results: List<Result>, active: Boolean, launch: (Action) -> Unit, save: () -> Unit) {
+private fun Dashboard(
+    results: List<Result>,
+    active: Boolean,
+    fileUri: Uri?,
+    mediaUri: Uri?,
+    launch: (Action) -> Unit,
+    save: () -> Unit
+) {
     val type = MaterialTheme.typography
     Scaffold { insets ->
         Column(Modifier.padding(insets).verticalScroll(rememberScrollState()).padding(18.dp),
@@ -188,7 +207,7 @@ private fun Dashboard(results: List<Result>, active: Boolean, launch: (Action) -
                     }
                 }
             }
-            LivePanel(results, active)
+            LivePanel(results, active, fileUri, mediaUri)
             if (BuildConfig.BASIC) {
                 Text("Basic build • SMS and call history are excluded from testing.", style = type.bodyMedium)
             }

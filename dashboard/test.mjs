@@ -10,6 +10,18 @@ test('session expires and cannot be forged',()=>{
   assert.equal(verify(token,'secret',expiry),null)
   assert.equal(verify(token+'0','secret'),null)
 })
+test('permanent session does not expire and cannot be forged from temporary',()=>{
+  process.env.VIEWER_UIDS='user1'
+  const perm=issue('secret','user1',Date.now(),{permanent:true})
+  assert.equal(perm.permanent,true)
+  const verified=verify(perm.token,'secret',Date.now()+86400000*365)
+  assert.equal(verified.id,perm.id)
+  assert.equal(verified.permanent,true)
+  assert.equal(verify(perm.token,'other'),null)
+  const temp=issue('secret','user1')
+  const [tid,,tsig]=temp.token.split('.')
+  assert.equal(verify(`${tid}.9999999999999.${tsig}`,'secret'),null)
+})
 test('decrypt only the authenticated snapshot',async()=>{
   const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
   const iv=crypto.getRandomValues(new Uint8Array(12))
@@ -66,7 +78,7 @@ test('API rejects unauthorized clients and forwards only the encrypted fields',a
   await session(req,res)
   assert.equal(res.code,401)
 })
-test('decryptRecords validates gzipped call log and SMS packets',async()=>{
+test('decryptRecords validates gzipped packets for all resource kinds',async()=>{
   const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
   async function pack(payload){
     const iv=crypto.getRandomValues(new Uint8Array(12))
@@ -78,7 +90,15 @@ test('decryptRecords validates gzipped call log and SMS packets',async()=>{
   assert.deepEqual(await decryptRecords(key,await pack(callsPayload)),callsPayload)
   const smsPayload={batch:'b2',kind:'sms',index:0,total:1,time:1700000000001,cleared:false,items:[{address:'+15559876',name:'Sam',body:'Hello',type:'Received',date:1700000000001,read:false}]}
   assert.deepEqual(await decryptRecords(key,await pack(smsPayload)),smsPayload)
-  await assert.rejects(decryptRecords(key,await pack({...callsPayload,kind:'contacts'})))
+  const contactsPayload={batch:'b3',kind:'contacts',index:0,total:1,time:1700000000002,cleared:false,items:[{name:'Alex',numbers:['+15551234'],emails:['alex@example.com']}]}
+  assert.deepEqual(await decryptRecords(key,await pack(contactsPayload)),contactsPayload)
+  const locationPayload={batch:'b4',kind:'location',index:0,total:1,time:1700000000003,cleared:false,items:[{latitude:28.6139,longitude:77.209,accuracy:25,provider:'network',time:1700000000003}]}
+  assert.deepEqual(await decryptRecords(key,await pack(locationPayload)),locationPayload)
+  const notifPayload={batch:'b5',kind:'notifications',index:0,total:1,time:1700000000004,cleared:false,items:[{app:'Messages',packageName:'com.android.mms',title:'Sam',text:'Hey',time:1700000000004}]}
+  assert.deepEqual(await decryptRecords(key,await pack(notifPayload)),notifPayload)
+  const filesPayload={batch:'b6',kind:'files',index:0,total:1,time:1700000000005,cleared:false,items:[{kind:'file',name:'notes.txt',mimeType:'text/plain',size:128,previewType:'text',preview:'hello'}]}
+  assert.deepEqual(await decryptRecords(key,await pack(filesPayload)),filesPayload)
+  await assert.rejects(decryptRecords(key,await pack({...callsPayload,kind:'unknown'})))
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,index:1,total:1})))
   await assert.rejects(decryptRecords(key,await pack({...callsPayload,items:[{number:123}]})))
 })

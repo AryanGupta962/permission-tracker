@@ -1,7 +1,7 @@
 import {encode,decode} from './packet.mjs'
 
 export type Room={
-  id:string;expiry:number;token:string;proof?:string;viewer:string;
+  id:string;expiry:number;permanent?:boolean;token:string;proof?:string;viewer:string;
   aes:CryptoKey;link?:string;iceServers:RTCIceServer[];cluster:string;key:string
 }
 export type Packet={iv:string;data:string}
@@ -16,10 +16,10 @@ export async function api(path:string,token:string,body:object,proof=''){
 async function key(raw:Uint8Array<ArrayBuffer>){
   return crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])
 }
-export async function createRoom(idToken:string):Promise<Room>{
-  const room=await api('session',idToken,{})
+export async function createRoom(idToken:string,permanent=true):Promise<Room>{
+  const room=await api('session',idToken,{permanent})
   const raw=crypto.getRandomValues(new Uint8Array(32))
-  return {...room,aes:await key(raw),link:location.origin+'/#'+room.token+'.'+encode(raw)}
+  return {...room,permanent:Boolean(room.permanent??permanent),aes:await key(raw),link:location.origin+'/#'+room.token+'.'+encode(raw)}
 }
 export async function joinRoom(fragment:string):Promise<Room>{
   const match=/^#([a-f0-9]{32}\.\d{13}\.[a-f0-9]{64})\.([\w-]{43})$/.exec(fragment)
@@ -27,6 +27,37 @@ export async function joinRoom(fragment:string):Promise<Room>{
   const [,token,secret]=match
   const room=await api('session',token,{join:true})
   return {...room,token,aes:await key(new Uint8Array(decode(secret)))}
+}
+
+type StoredRoom={
+  id:string;expiry:number;token:string;proof?:string;viewer:string;
+  link:string;iceServers:RTCIceServer[];cluster:string;key:string
+}
+const STORAGE_PREFIX='perm_tester_devices_'
+export function savePermanentRooms(uid:string,rooms:Room[]){
+  try{
+    const list:StoredRoom[]=rooms.filter(r=>r.permanent&&r.link).map(r=>({
+      id:r.id,expiry:r.expiry,token:r.token,proof:r.proof,viewer:r.viewer,
+      link:r.link!,iceServers:r.iceServers,cluster:r.cluster,key:r.key
+    }))
+    localStorage.setItem(STORAGE_PREFIX+uid,JSON.stringify(list))
+  }catch{}
+}
+export async function loadPermanentRooms(uid:string):Promise<Room[]>{
+  try{
+    const raw=localStorage.getItem(STORAGE_PREFIX+uid)
+    if(!raw)return []
+    const parsed=JSON.parse(raw) as StoredRoom[]
+    if(!Array.isArray(parsed))return []
+    const out:Room[]=[]
+    for(const item of parsed){
+      const hash=item.link?.split('#')[1]
+      const match=/^([a-f0-9]{32}\.\d{13}\.[a-f0-9]{64})\.([\w-]{43})$/.exec(hash||'')
+      if(!match)continue
+      out.push({...item,permanent:true,aes:await key(new Uint8Array(decode(match[2])))})
+    }
+    return out
+  }catch{return []}
 }
 
 // Only encrypted negotiation data crosses the relay. Private items use the peer channel.

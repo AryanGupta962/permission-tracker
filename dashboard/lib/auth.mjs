@@ -4,21 +4,29 @@ const mac=(s,input)=>createHmac('sha256',s).update(input).digest('hex')
 export function accounts(){
   return (process.env.VIEWER_UIDS||'').split(',').map(x=>x.trim()).filter(Boolean)
 }
-export function issue(secret,uid,now=Date.now()){
-  const id=randomBytes(16).toString('hex'),expiry=now+900000
+export const PERMANENT_EXPIRY=9999999999999
+
+export function issue(secret,uid,now=Date.now(),{permanent=false}={}){
+  const id=randomBytes(16).toString('hex')
+  const expiry=permanent?PERMANENT_EXPIRY:now+900000
   const value=id+'.'+expiry
-  return {id,expiry,token:value+'.'+mac(secret,'owner:'+uid+':'+value),
-    proof:mac(secret,'viewer:'+uid+':'+value)}
+  const ownerPrefix=permanent?'owner-perm:':'owner:'
+  const viewerPrefix=permanent?'viewer-perm:':'viewer:'
+  return {id,expiry,permanent,token:value+'.'+mac(secret,ownerPrefix+uid+':'+value),
+    proof:mac(secret,viewerPrefix+uid+':'+value)}
 }
 export function verify(token,secret,now=Date.now()){
   if(typeof token!=='string'||!/^[a-f0-9]{32}\.\d{13}\.[a-f0-9]{64}$/.test(token))return null
   const [id,expiry,sig]=token.split('.')
-  if(+expiry<=now||+expiry>now+900000)return null
+  const permanent=+expiry===PERMANENT_EXPIRY
+  if(!permanent&&(+expiry<=now||+expiry>now+900000))return null
   const value=id+'.'+expiry
+  const ownerPrefix=permanent?'owner-perm:':'owner:'
+  const viewerPrefix=permanent?'viewer-perm:':'viewer:'
   for(const uid of accounts()){
-    const expected=mac(secret,'owner:'+uid+':'+value)
+    const expected=mac(secret,ownerPrefix+uid+':'+value)
     if(timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))
-      return {uid,id,expiry:+expiry,proof:mac(secret,'viewer:'+uid+':'+value)}
+      return {uid,id,expiry:+expiry,permanent,proof:mac(secret,viewerPrefix+uid+':'+value)}
   }
   return null
 }
@@ -60,7 +68,8 @@ export function connection(uid,expiry){
   const {PUSHER_KEY:key,PUSHER_CLUSTER:cluster,TURN_SECRET,TURN_URLS}=process.env
   const iceServers=[{urls:'stun:stun.l.google.com:19302'}]
   if(TURN_SECRET && TURN_URLS){
-    const username=Math.ceil(expiry/1000)+':'+randomBytes(6).toString('hex')
+    const turnExpiry=Math.min(expiry,Date.now()+86400000)
+    const username=Math.ceil(turnExpiry/1000)+':'+randomBytes(6).toString('hex')
     iceServers.push({urls:TURN_URLS.split(','),username,
       credential:createHmac('sha1',TURN_SECRET).update(username).digest('base64')})
   }

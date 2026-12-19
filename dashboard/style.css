@@ -23,7 +23,12 @@ aside p{margin-top:16px;font-size:14px}
 aside button,input{width:100%;margin-top:18px}
 aside button{color:#103c38;background:#8de8cd}
 label{display:block;margin-top:23px;font-size:14px}
-input{margin-top:7px;background:white}
+input{margin-top:7px;background:white;color:#16373a}
+input::placeholder{color:#587174}
+.pw-wrap{position:relative;margin-top:7px}
+.pw-wrap input{margin-top:0;padding-right:46px}
+.pw-toggle{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:auto;margin:0;padding:6px;background:transparent;color:#3d5c60;display:grid;place-items:center;border-radius:8px}
+.pw-toggle:hover{background:#e4f0ef;filter:none}
 .end{background:transparent;color:white;border:1px solid #76a4a2}
 article{background:white;border:1px solid #dae4e5;overflow:hidden}
 .bar,.summary{padding:18px 26px;border-bottom:1px solid #e7efef}
@@ -64,4 +69,8 @@ article,aside{min-width:0}
 .badge.unread{background:#fff1db;color:#714307}
 .meta{display:block;margin-top:4px;letter-spacing:.4px}
 .sms-body{margin-top:6px;color:#16373a;white-space:pre-wrap;overflow-wrap:anywhere}
+.map-link{display:inline-block;margin-top:8px;color:#00695b;font-weight:600;text-decoration:none}
+.map-link:hover{text-decoration:underline}
+.file-thumb{display:block;max-width:260px;max-height:260px;margin-top:10px;border-radius:12px;border:1px solid #dae4e5}
+.file-snippet{margin-top:10px;max-height:220px;overflow:auto;font-size:13px;font-family:ui-monospace,monospace}
 @media(max-width:500px){nav button{font-size:13px;padding:10px}aside{padding:20px}.title{gap:10px}.tabs,.record{padding-left:15px;padding-right:15px}}

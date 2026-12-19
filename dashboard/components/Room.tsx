@@ -5,8 +5,13 @@ import {decrypt,decryptRecords,decode,privateItem} from '../lib/packet.mjs'
 type Snapshot={device:string;time:number;checks:Record<string,string>;received:number}
 type CallRecord={number:string;name:string;type:string;date:number;duration:number}
 type SmsRecord={address:string;name:string;body:string;type:string;date:number;read:boolean}
+type ContactRecord={name:string;numbers:string[];emails:string[]}
+type LocationRecord={latitude:number;longitude:number;accuracy:number;provider:string;time:number}
+type NotificationRecord={app:string;packageName:string;title:string;text:string;time:number}
+type FileRecord={kind:string;name:string;mimeType:string;size:number;previewType:string;preview:string}
+type RecordKind='calls'|'sms'|'contacts'|'location'|'notifications'|'files'
 type RecordFeed<T>={items:T[];time:number}
-type Tab='permissions'|'calls'|'sms'
+type Tab='permissions'|RecordKind
 type Item={text:string;kind:string;until:number}
 type Kind='audio'|'video'
 type Props={room:Room;close:()=>void}
@@ -20,6 +25,13 @@ function formatDuration(sec:number){
 
 function formatTime(ms:number){
   return ms>0?new Date(ms).toLocaleString():'Unknown time'
+}
+
+function formatSize(bytes:number){
+  if(bytes<=0)return 'Unknown size'
+  if(bytes<1024)return bytes+' B'
+  if(bytes<1024*1024)return (bytes/1024).toFixed(1)+' KB'
+  return (bytes/(1024*1024)).toFixed(2)+' MB'
 }
 
 function Video({stream,local=false}:{stream:MediaStream;local?:boolean}){
@@ -74,14 +86,20 @@ function ShareItem({send}:{send:(item:Item|null)=>void}){
 
 export default function RoomView({room,close}:Props){
   const owner=!room.link
+  const permanent=Boolean(room.permanent)
   const [now,setNow]=useState(Date.now)
   const [status,setStatus]=useState('Connecting to relay…')
   const [ready,setReady]=useState(false)
+  const [online,setOnline]=useState(false)
   const [offer,setOffer]=useState('')
   const [connected,setConnected]=useState(false)
   const [report,setReport]=useState<Snapshot|null>(null)
   const [calls,setCalls]=useState<RecordFeed<CallRecord>|null>(null)
   const [sms,setSms]=useState<RecordFeed<SmsRecord>|null>(null)
+  const [contacts,setContacts]=useState<RecordFeed<ContactRecord>|null>(null)
+  const [locations,setLocations]=useState<RecordFeed<LocationRecord>|null>(null)
+  const [notifications,setNotifications]=useState<RecordFeed<NotificationRecord>|null>(null)
+  const [files,setFiles]=useState<RecordFeed<FileRecord>|null>(null)
   const [tab,setTab]=useState<Tab>('permissions')
   const [query,setQuery]=useState('')
   const [item,setItem]=useState<Item|null>(null)
@@ -95,10 +113,22 @@ export default function RoomView({room,close}:Props){
   const closed=useRef(false)
   const last=useRef(0)
   const reportAt=useRef(0)
-  const lastRecordTime=useRef({calls:0,sms:0})
+  const lastRecordTime=useRef<Record<RecordKind,number>>({
+    calls:0,sms:0,contacts:0,location:0,notifications:0,files:0
+  })
   const batches=useRef(new Map<string,{total:number;time:number;chunks:(unknown[]|undefined)[]}>())
   const endRef=useRef(close)
   endRef.current=close
+
+  function clearFeeds(){
+    setCalls(null)
+    setSms(null)
+    setContacts(null)
+    setLocations(null)
+    setNotifications(null)
+    setFiles(null)
+    batches.current.clear()
+  }
 
   function release(){
     closed.current=true
@@ -113,7 +143,7 @@ export default function RoomView({room,close}:Props){
     release()
     endRef.current()
   }
-  function alive(){return !closed.current&&Date.now()<room.expiry&&!document.hidden}
+  function alive(){return !closed.current&&(permanent||Date.now()<room.expiry)&&((permanent&&!owner)||!document.hidden)}
   function attach(channel:RTCDataChannel){
     data.current=channel
     channel.onopen=()=>{
@@ -123,7 +153,6 @@ export default function RoomView({room,close}:Props){
     }
     channel.onclose=end
     channel.onerror=end
-    // The phone accepts no remote commands or requests for content.
     if(!owner)channel.onmessage=e=>{
       if(!alive())return end()
       if(typeof e.data!=='string'||e.data.length>6000)return
@@ -182,20 +211,22 @@ export default function RoomView({room,close}:Props){
     let disconnect=()=>{}
     const tick=()=>{
       const t=Date.now()
-      if(t>=room.expiry)return end()
+      if(!permanent&&t>=room.expiry)return end()
       setNow(t)
       setItem(prev=>prev&&prev.until>t?prev:null)
       if(reportAt.current&&t-reportAt.current>=25000){
         reportAt.current=0
-        setReport(null)
-        setCalls(null)
-        setSms(null)
-        batches.current.clear()
+        setOnline(false)
+        if(permanent){
+          setStatus('Phone offline · waiting for device to come online')
+        }else{
+          setReport(null)
+          clearFeeds()
+        }
       }
     }
     const timer=setInterval(tick,500)
-    // An unpaired viewer can switch tabs to deliver an invitation.
-    const hidden=()=>{if(document.hidden&&(owner||pc.current||last.current))end()}
+    const hidden=()=>{if(document.hidden&&!(permanent&&!owner)&&(owner||pc.current||last.current))end()}
     document.addEventListener('visibilitychange',hidden)
     window.addEventListener('pagehide',end)
     async function listen(){
@@ -207,18 +238,26 @@ export default function RoomView({room,close}:Props){
         if(disposed||current==='connected')return
         if(pc.current)return end()
         reportAt.current=0
-        setReady(false);setReport(null);setCalls(null);setSms(null);batches.current.clear()
+        setReady(false);setOnline(false)
+        if(!permanent){setReport(null);clearFeeds()}
         setStatus('Reconnecting to relay…')
       })
       const channel=socket.subscribe('snapshot-'+room.id)
       channel.bind('pusher:subscription_succeeded',()=>{
         setReady(true)
-        setStatus(owner?'Check the viewer ID before joining.':'Waiting for approval on the phone.')
+        setStatus(owner?'Check the viewer ID before joining.':
+          permanent?'Waiting for phone to come online…':'Waiting for approval on the phone.')
       })
       channel.bind('stop',async (packet:Packet)=>{
         try{
           const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},room.aes,decode(packet.data))
-          if(!disposed&&new TextDecoder().decode(raw)==='session-ended')end()
+          if(!disposed&&new TextDecoder().decode(raw)==='session-ended'){
+            if(permanent&&!owner){
+              reportAt.current=0
+              setOnline(false)
+              setStatus('Phone owner paused sharing')
+            }else end()
+          }
         }catch{}
       })
       if(!owner)channel.bind('update',async (packet:Packet)=>{
@@ -228,22 +267,31 @@ export default function RoomView({room,close}:Props){
           last.current=snap.time
           const received=Date.now()
           reportAt.current=received
+          setOnline(true)
           setReport({...snap,received})
-          setStatus('Permission report received')
+          setStatus('Device online · live report received')
         }catch{}
       })
       if(!owner)channel.bind('records',async (packet:Packet)=>{
         try{
           const chunk=await decryptRecords(room.aes,packet)
           if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
-          const kind=chunk.kind as 'calls'|'sms'
+          const kind=chunk.kind as RecordKind
           if(chunk.time<lastRecordTime.current[kind])return
+          const apply=(value:unknown[]|null,time:number)=>{
+            if(kind==='calls')setCalls(value?{items:value as CallRecord[],time}:null)
+            else if(kind==='sms')setSms(value?{items:value as SmsRecord[],time}:null)
+            else if(kind==='contacts')setContacts(value?{items:value as ContactRecord[],time}:null)
+            else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
+            else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
+            else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
+          }
           if(chunk.cleared){
             lastRecordTime.current[kind]=chunk.time
-            if(kind==='calls')setCalls(null);else setSms(null)
+            apply(null,chunk.time)
             return
           }
-          if(batches.current.size>10)batches.current.clear()
+          if(batches.current.size>16)batches.current.clear()
           const key=kind+':'+chunk.batch
           let entry=batches.current.get(key)
           if(!entry||entry.total!==chunk.total){
@@ -254,9 +302,7 @@ export default function RoomView({room,close}:Props){
           if(entry.chunks.every(Boolean)){
             batches.current.delete(key)
             lastRecordTime.current[kind]=entry.time
-            const items=entry.chunks.flat()
-            if(kind==='calls')setCalls({items:items as CallRecord[],time:entry.time})
-            else setSms({items:items as SmsRecord[],time:entry.time})
+            apply(entry.chunks.flat(),entry.time)
           }
         }catch{}
       })
@@ -314,7 +360,7 @@ export default function RoomView({room,close}:Props){
     }finally{setBusy(false)}
   }
   function download(){
-    if(!alive()||!report||Date.now()-report.received>=25000)return
+    if(!alive()||!report||(!permanent&&Date.now()-report.received>=25000))return
     const text=[report.device,new Date(report.time).toISOString(),...Object.entries(report.checks).map(([k,v])=>k+': '+v)].join('\n')
     const url=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}))
     const a=document.createElement('a')
@@ -325,44 +371,57 @@ export default function RoomView({room,close}:Props){
   const q=query.trim().toLowerCase()
   const filteredCalls=calls?.items.filter(c=>!q||c.number.toLowerCase().includes(q)||c.name.toLowerCase().includes(q)||c.type.toLowerCase().includes(q))??[]
   const filteredSms=sms?.items.filter(m=>!q||m.address.toLowerCase().includes(q)||m.name.toLowerCase().includes(q)||m.body.toLowerCase().includes(q)||m.type.toLowerCase().includes(q))??[]
+  const filteredContacts=contacts?.items.filter(c=>!q||c.name.toLowerCase().includes(q)||c.numbers.some(n=>n.toLowerCase().includes(q))||c.emails.some(e=>e.toLowerCase().includes(q)))??[]
+  const filteredNotifs=notifications?.items.filter(n=>!q||n.app.toLowerCase().includes(q)||n.packageName.toLowerCase().includes(q)||n.title.toLowerCase().includes(q)||n.text.toLowerCase().includes(q))??[]
+
+  const selectTab=(next:Tab)=>{setTab(next);setQuery('')}
+  const tabList:{id:Tab;label:string}[]=[
+    {id:'permissions',label:'Permissions'},
+    {id:'calls',label:`Calls${calls?` (${calls.items.length})`:''}`},
+    {id:'sms',label:`SMS${sms?` (${sms.items.length})`:''}`},
+    {id:'contacts',label:`Contacts${contacts?` (${contacts.items.length})`:''}`},
+    {id:'location',label:`Location${locations&&locations.items.length?' ●':''}`},
+    {id:'notifications',label:`Notifications${notifications?` (${notifications.items.length})`:''}`},
+    {id:'files',label:`Files & Media${files?` (${files.items.length})`:''}`}
+  ]
+
   return <section>
     <aside>
       <small>{owner?'PHONE OWNER':'DEVICE'} · {room.id.slice(0,8)}</small>
-      <h2>{Math.floor(left/60)}:{String(left%60).padStart(2,'0')} remaining</h2>
+      <h2>{permanent?'Permanent link':`${Math.floor(left/60)}:${String(left%60).padStart(2,'0')} remaining`}</h2>
       <p className="uid">Viewer UID · {room.viewer}</p>
-      <p aria-live="polite">{!owner&&!report&&last.current?'Phone offline · report cleared':status}</p>
-      {!owner&&!pc.current&&!offer&&!report&&!last.current&&<button disabled={!ready} onClick={async()=>{
+      <p aria-live="polite">{!owner&&!online&&last.current?`Phone offline · last seen ${new Date(last.current).toLocaleTimeString()}`:status}</p>
+      {!owner&&!pc.current&&!offer&&(permanent||(!report&&!last.current))&&<button disabled={!ready} onClick={async()=>{
         try{await navigator.clipboard.writeText(room.link!);setCopied(true)}
         catch{setStatus('Allow clipboard access to copy the invitation.')}
-      }}>{copied?'Copied · Copy again':'Copy private invitation'}</button>}
+      }}>{copied?'Copied · Copy again':'Copy pairing link'}</button>}
       {!pc.current&&!report&&!last.current&&(owner||offer)&&<>
         <p>Joining establishes a direct connection and may reveal your network address. Camera and microphone start off.</p>
         <button disabled={!ready} onClick={negotiate}>{owner?'Approve & join':'Accept session'}</button>
       </>}
-      <button className="end" onClick={end}>End session</button>
+      <button className="end" onClick={end}>{permanent?'Unpair device':'End session'}</button>
     </aside>
     <article>
       <div className="bar"><strong>{report?'Live device view':'Private sharing'}</strong>
-        <span className={connected||report?'live':'idle'}>{connected||report?'● Live':'○ Pending'}</span></div>
+        <span className={connected||(report&&(online||!permanent))?'live':'idle'}>
+          {connected?'● Live':report?(online||!permanent?'● Online':'○ Offline'):'○ Pending'}
+        </span></div>
       {report?<>
         <div className="tabs" role="tablist" aria-label="Device data views">
-          <button type="button" role="tab" aria-selected={tab==='permissions'}
-            className={tab==='permissions'?'tab active':'tab'} onClick={()=>{setTab('permissions');setQuery('')}}>
-            Permissions</button>
-          <button type="button" role="tab" aria-selected={tab==='calls'}
-            className={tab==='calls'?'tab active':'tab'} onClick={()=>{setTab('calls');setQuery('')}}>
-            Call logs{calls?` (${calls.items.length})`:''}</button>
-          <button type="button" role="tab" aria-selected={tab==='sms'}
-            className={tab==='sms'?'tab active':'tab'} onClick={()=>{setTab('sms');setQuery('')}}>
-            SMS{sms?` (${sms.items.length})`:''}</button>
+          {tabList.map(t=><button key={t.id} type="button" role="tab" aria-selected={tab===t.id}
+            className={tab===t.id?'tab active':'tab'} onClick={()=>selectTab(t.id)}>
+            {t.label}</button>)}
         </div>
         {tab==='permissions'&&<>
           <div className="summary"><h2>{report.device}</h2><button onClick={download}>Download statuses</button></div>
           {Object.entries(report.checks).map(([k,v])=><div className="bar" key={k}>{k}<span>{v}</span></div>)}
+          {(report.checks['Camera']==='Granted'||report.checks['Microphone']==='Granted')&&<div className="summary">
+            <p><strong>Camera / Microphone:</strong> These stream live over WebRTC. For live video or audio, ask the phone owner to tap <em>Open live Camera/Mic session in browser</em>.</p>
+          </div>}
         </>}
         {tab==='calls'&&(!calls?<div className="summary">
           <h3>Call logs not shared</h3>
-          <p>The phone owner must grant Call history permission and approve sharing Call logs in the app.</p>
+          <p>Grant Call history permission on the phone and keep Call logs enabled in Live dashboard.</p>
         </div>:<>
           <div className="summary">
             <div className="bar-inline"><strong>{calls.items.length} recent call entries</strong>
@@ -381,7 +440,7 @@ export default function RoomView({room,close}:Props){
         </>)}
         {tab==='sms'&&(!sms?<div className="summary">
           <h3>SMS messages not shared</h3>
-          <p>The phone owner must grant SMS permission and approve sharing SMS messages in the app.</p>
+          <p>Grant SMS permission on the phone and keep SMS enabled in Live dashboard.</p>
         </div>:<>
           <div className="summary">
             <div className="bar-inline"><strong>{sms.items.length} recent SMS messages</strong>
@@ -402,6 +461,73 @@ export default function RoomView({room,close}:Props){
               <p className="sms-body">{m.body||'(empty message)'}</p>
             </div>)}
         </>)}
+        {tab==='contacts'&&(!contacts?<div className="summary">
+          <h3>Contacts not shared</h3>
+          <p>Grant Contacts permission on the phone and keep Contacts enabled in Live dashboard.</p>
+        </div>:<>
+          <div className="summary">
+            <div className="bar-inline"><strong>{contacts.items.length} contacts</strong>
+              <small>Synced {new Date(contacts.time).toLocaleTimeString()}</small></div>
+            <input type="search" className="filter" value={query} onChange={e=>setQuery(e.target.value)}
+              placeholder="Filter by name, phone number, or email…" aria-label="Filter contacts"/>
+          </div>
+          {!filteredContacts.length?<div className="summary"><p>{contacts.items.length?'No matching contacts.':'No contacts found on this device.'}</p></div>
+            :filteredContacts.map((c,i)=><div className="record" key={i}>
+              <strong>{c.name}</strong>
+              {c.numbers.length>0&&<p>{c.numbers.join(' · ')}</p>}
+              {c.emails.length>0&&<small className="meta">{c.emails.join(' · ')}</small>}
+            </div>)}
+        </>)}
+        {tab==='location'&&(!locations?<div className="summary">
+          <h3>Location not shared</h3>
+          <p>Grant Approximate location permission on the phone and keep Location enabled in Live dashboard.</p>
+        </div>:locations.items.length===0?<div className="summary">
+          <h3>No cached location yet</h3>
+          <p>Location permission is granted, but the phone reported no last known location yet.</p>
+        </div>:locations.items.map((loc,i)=><div className="summary" key={i}>
+          <div className="bar-inline">
+            <strong>{loc.latitude.toFixed(5)}, {loc.longitude.toFixed(5)}</strong>
+            <span className="badge">±{Math.round(loc.accuracy)} m</span>
+          </div>
+          <p className="meta">Provider: {loc.provider} · {formatTime(loc.time)}</p>
+          <p><a className="map-link" href={`https://www.google.com/maps?q=${encodeURIComponent(loc.latitude+','+loc.longitude)}`}
+            target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a></p>
+        </div>))}
+        {tab==='notifications'&&(!notifications?<div className="summary">
+          <h3>Notifications not shared</h3>
+          <p>Grant Notification access on the phone and keep Notifications enabled in Live dashboard.</p>
+        </div>:<>
+          <div className="summary">
+            <div className="bar-inline"><strong>{notifications.items.length} notifications</strong>
+              <small>Synced {new Date(notifications.time).toLocaleTimeString()}</small></div>
+            <input type="search" className="filter" value={query} onChange={e=>setQuery(e.target.value)}
+              placeholder="Filter by app, title, or text…" aria-label="Filter notifications"/>
+          </div>
+          {!filteredNotifs.length?<div className="summary"><p>{notifications.items.length?'No matching notifications.':'No active notifications right now.'}</p></div>
+            :filteredNotifs.map((n,i)=><div className="record" key={i}>
+              <div className="bar-inline">
+                <strong>{n.app}</strong>
+                <span className="badge">{formatTime(n.time)}</span>
+              </div>
+              {n.title&&<p><strong>{n.title}</strong></p>}
+              {n.text&&<p className="sms-body">{n.text}</p>}
+              <small className="meta">{n.packageName}</small>
+            </div>)}
+        </>)}
+        {tab==='files'&&(!files?<div className="summary">
+          <h3>No files or media shared</h3>
+          <p>Select a File or Photo/Video on the phone and keep Selected File / Photo &amp; Video enabled in Live dashboard.</p>
+        </div>:files.items.length===0?<div className="summary">
+          <p>No readable file or media item is currently selected.</p>
+        </div>:files.items.map((f,i)=><div className="record" key={i}>
+          <div className="bar-inline">
+            <strong>{f.name}</strong>
+            <span className="badge">{f.kind==='media'?'Photo / Video':'File'}</span>
+          </div>
+          <small className="meta">{f.mimeType} · {formatSize(f.size)}</small>
+          {f.previewType==='image'&&f.preview.startsWith('data:image/')&&<img className="file-thumb" src={f.preview} alt={f.name}/>}
+          {f.previewType==='text'&&f.preview&&<blockquote className="file-snippet">{f.preview}</blockquote>}
+        </div>))}
       </>:
       !connected?<div className="empty"><div className="phone">✓</div>
         <h2>{owner?'You decide what to share':'Pair one phone'}</h2>

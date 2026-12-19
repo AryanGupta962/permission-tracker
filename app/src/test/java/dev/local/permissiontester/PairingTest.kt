@@ -13,4 +13,13 @@ class PairingTest {
         assertNull(parsePairing(link.replace("https", "http"), expiry - 10))
         assertNull(parsePairing(link.replace("dashboard", "dashboard@other"), expiry - 10))
     }
+
+    @Test fun permanentPairingAcceptedWithoutExpiryLimit() {
+        val permLink = "https://dashboard.example/#" + "a".repeat(32) + ".$PERMANENT_EXPIRY." +
+            "b".repeat(64) + "." + "c".repeat(43)
+        val parsed = parsePairing(permLink, 1900000000000L)
+        assertNotNull(parsed)
+        assertEquals("dashboard.example", parsed?.host)
+        assertTrue(parsed?.permanent == true)
+    }
 }

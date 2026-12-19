@@ -2,7 +2,7 @@ import Head from 'next/head'
 import {useRef,useState,useEffect,FormEvent} from 'react'
 import type {User} from 'firebase/auth'
 import RoomView from '../components/Room'
-import {createRoom,joinRoom,Room} from '../lib/session'
+import {createRoom,joinRoom,loadPermanentRooms,savePermanentRooms,Room} from '../lib/session'
 
 async function authClient(){
   const {getApps,initializeApp}=await import('firebase/app')
@@ -19,6 +19,7 @@ export default function Home(){
   const [mode,setMode]=useState<'loading'|'owner'|'viewer'>('loading')
   const [error,setError]=useState('')
   const [busy,setBusy]=useState(false)
+  const [showPassword,setShowPassword]=useState(false)
   const initialized=useRef(false)
   const generation=useRef(0)
   useEffect(()=>{
@@ -42,10 +43,14 @@ export default function Home(){
     const current=generation.current
     setBusy(true);setError('')
     try{
-      const room=await createRoom(await viewer.getIdToken())
+      const room=await createRoom(await viewer.getIdToken(),true)
       if(current===generation.current){
         setUser(viewer)
-        setRooms(list=>[room,...list])
+        setRooms(list=>{
+          const next=[room,...list]
+          savePermanentRooms(viewer.uid,next)
+          return next
+        })
       }
     }catch(e){setError(e instanceof Error?e.message:'Session unavailable.')}
     finally{setBusy(false)}
@@ -60,7 +65,13 @@ export default function Home(){
       const {signInWithEmailAndPassword}=await import('firebase/auth')
       const auth=await authClient()
       const result=await signInWithEmailAndPassword(auth,String(values.get('email')),String(values.get('password')))
-      await add(result.user)
+      const saved=await loadPermanentRooms(result.user.uid)
+      if(saved.length){
+        setUser(result.user)
+        setRooms(saved)
+      }else{
+        await add(result.user)
+      }
     }catch{setError('Cannot sign in. Check Firebase configuration and credentials.')}
     finally{setBusy(false)}
   }
@@ -77,7 +88,8 @@ export default function Home(){
     <main>
       <div className="title">
         <div><h1>{owner?'Your sharing controls':'Device sessions'}</h1>
-          <p>15 minutes maximum · Keep this tab visible. Hiding it ends active sharing.</p>
+          <p>{owner?'15 minutes maximum · Keep this tab visible. Hiding it ends active sharing.':
+            'Permanent connections · Paired devices stay connected and sync whenever the phone owner comes online.'}</p>
         </div>
         {user&&<button disabled={busy||rooms.length>=5} onClick={()=>add(user)}>+ Pair phone · {rooms.length}/5</button>}
       </div>
@@ -87,7 +99,19 @@ export default function Home(){
           <form onSubmit={login}>
             <h2>Connect your devices</h2>
             <label>Email<input type="email" name="email" autoComplete="username" required/></label>
-            <label>Password<input type="password" name="password" autoComplete="current-password" required/></label>
+            <label>Password
+              <div className="pw-wrap">
+                <input type={showPassword?'text':'password'} name="password" autoComplete="current-password" required/>
+                <button type="button" className="pw-toggle"
+                  aria-label={showPassword?'Hide password':'Show password'}
+                  aria-pressed={showPassword}
+                  onClick={()=>setShowPassword(v=>!v)}>
+                  {showPassword
+                    ?<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                    :<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>}
+                </button>
+              </div>
+            </label>
             <button disabled={busy}>{busy?'Connecting…':'Sign in & pair →'}</button>
           </form>
         </aside>
@@ -99,8 +123,12 @@ export default function Home(){
         </article>
       </section>}
       {rooms.map(room=><RoomView key={room.id} room={room} close={()=>{
-        setRooms(list=>list.filter(entry=>entry.id!==room.id))
-        setError('Session '+room.id.slice(0,8)+' closed. Create a fresh invitation to reconnect.')
+        setRooms(list=>{
+          const next=list.filter(entry=>entry.id!==room.id)
+          if(user)savePermanentRooms(user.uid,next)
+          return next
+        })
+        setError('Device '+room.id.slice(0,8)+' unpaired. Create a fresh invitation to pair again.')
       }}/>)}
       {user&&!rooms.length&&<p>No sessions open.</p>}
       <footer>Permission reports can be saved separately. Private shares have no download or history.</footer>

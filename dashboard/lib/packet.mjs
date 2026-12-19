@@ -17,22 +17,38 @@ async function gunzip(bytes){
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
 }
 
+const RECORD_KINDS=['calls','sms','contacts','location','notifications','files']
+
 export async function decryptRecords(key,packet){
   const compressed=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},key,decode(packet.data))
   const raw=await gunzip(new Uint8Array(compressed))
   const payload=JSON.parse(new TextDecoder().decode(raw))
   const {batch,kind,index,total,time,cleared=false,items}=payload||{}
   if(typeof batch!=='string'||!batch||batch.length>64)throw new Error('Invalid batch')
-  if(kind!=='calls'&&kind!=='sms')throw new Error('Invalid record kind')
-  if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||total<1||total>25||index<0||index>=total)
+  if(!RECORD_KINDS.includes(kind))throw new Error('Invalid record kind')
+  if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||total<1||total>50||index<0||index>=total)
     throw new Error('Invalid chunk bounds')
   if(!Number.isSafeInteger(time))throw new Error('Invalid time')
-  if(typeof cleared!=='boolean'||!Array.isArray(items)||items.length>50)throw new Error('Invalid items')
+  if(typeof cleared!=='boolean'||!Array.isArray(items)||items.length>200)throw new Error('Invalid items')
   const valid=kind==='calls'
     ?items.every(x=>x&&typeof x==='object'&&typeof x.number==='string'&&typeof x.name==='string'&&
       typeof x.type==='string'&&Number.isSafeInteger(x.date)&&Number.isSafeInteger(x.duration)&&x.duration>=0)
-    :items.every(x=>x&&typeof x==='object'&&typeof x.address==='string'&&typeof x.name==='string'&&
+    :kind==='sms'
+    ?items.every(x=>x&&typeof x==='object'&&typeof x.address==='string'&&typeof x.name==='string'&&
       typeof x.body==='string'&&typeof x.type==='string'&&Number.isSafeInteger(x.date)&&typeof x.read==='boolean')
+    :kind==='contacts'
+    ?items.every(x=>x&&typeof x==='object'&&typeof x.name==='string'&&
+      Array.isArray(x.numbers)&&x.numbers.every(n=>typeof n==='string')&&
+      Array.isArray(x.emails)&&x.emails.every(e=>typeof e==='string'))
+    :kind==='location'
+    ?items.every(x=>x&&typeof x==='object'&&typeof x.latitude==='number'&&typeof x.longitude==='number'&&
+      typeof x.accuracy==='number'&&x.accuracy>=0&&typeof x.provider==='string'&&Number.isSafeInteger(x.time))
+    :kind==='notifications'
+    ?items.every(x=>x&&typeof x==='object'&&typeof x.app==='string'&&typeof x.packageName==='string'&&
+      typeof x.title==='string'&&typeof x.text==='string'&&Number.isSafeInteger(x.time))
+    :items.every(x=>x&&typeof x==='object'&&typeof x.kind==='string'&&typeof x.name==='string'&&
+      typeof x.mimeType==='string'&&Number.isSafeInteger(x.size)&&x.size>=0&&
+      typeof x.previewType==='string'&&typeof x.preview==='string')
   if(!valid)throw new Error('Invalid record item')
   return {batch,kind,index,total,time,cleared,items}
 }

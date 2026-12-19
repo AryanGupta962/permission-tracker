@@ -59,4 +59,23 @@ class RecordsTest {
             assertTrue(json.contains("\"batch\":\"batch50\""))
         }
     }
+
+    @Test fun serializeNewResourceRecordsProducesValidJsonFields() {
+        val contact = ContactRecord("Alex", listOf("+15551234"), listOf("alex@example.com")).toJson()
+        assertTrue(contact.contains("\"name\":\"Alex\""))
+        assertTrue(contact.contains("\"+15551234\""))
+        assertTrue(contact.contains("\"alex@example.com\""))
+
+        val location = LocationRecord(28.6139, 77.209, 25.0, "network", 1700000000003L).toJson()
+        assertTrue(location.contains("\"latitude\":28.6139"))
+        assertTrue(location.contains("\"provider\":\"network\""))
+
+        val notif = NotificationRecord("Messages", "com.android.mms", "Sam", "Hi\nthere", 1700000000004L).toJson()
+        assertTrue(notif.contains("\"app\":\"Messages\""))
+        assertTrue(notif.contains("\"text\":\"Hi\\nthere\""))
+
+        val file = FileRecord("file", "notes.txt", "text/plain", 128L, "text", "hello").toJson()
+        assertTrue(file.contains("\"mimeType\":\"text/plain\""))
+        assertTrue(file.contains("\"size\":128"))
+    }
 }

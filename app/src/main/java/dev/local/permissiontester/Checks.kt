@@ -59,8 +59,96 @@ fun Context.selection(media: Boolean, uri: Uri?): Result {
     })
 }
 
-// No notification callbacks, queries, or content processing.
-class AccessProbe : android.service.notification.NotificationListenerService()
+// In-memory notification listener; never written to disk and cleared on disconnect.
+object NotificationStore {
+    @Volatile var service: AccessProbe? = null
+    private val recent = ArrayDeque<NotificationRecord>()
+    private const val MAX_RECENT = 60
+
+    @Synchronized
+    fun record(item: NotificationRecord) {
+        recent.removeAll { it.packageName == item.packageName && it.title == item.title && it.text == item.text }
+        recent.addFirst(item)
+        while (recent.size > MAX_RECENT) recent.removeLast()
+    }
+
+    @Synchronized
+    fun snapshot(limit: Int): List<NotificationRecord> {
+        val current = try {
+            service?.readActiveNotifications(limit).orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val merged = LinkedHashMap<String, NotificationRecord>()
+        for (item in current) {
+            merged["${item.packageName}|${item.title}|${item.text}"] = item
+        }
+        for (item in recent) {
+            if (merged.size >= limit) break
+            merged.putIfAbsent("${item.packageName}|${item.title}|${item.text}", item)
+        }
+        return merged.values.sortedByDescending { it.time }.take(limit)
+    }
+
+    @Synchronized
+    fun clear() {
+        recent.clear()
+    }
+}
+
+class AccessProbe : android.service.notification.NotificationListenerService() {
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        NotificationStore.service = this
+    }
+
+    override fun onListenerDisconnected() {
+        if (NotificationStore.service === this) NotificationStore.service = null
+        NotificationStore.clear()
+        super.onListenerDisconnected()
+    }
+
+    override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+        val record = sbn?.toNotificationRecord(this) ?: return
+        NotificationStore.record(record)
+    }
+
+    fun readActiveNotifications(limit: Int): List<NotificationRecord> {
+        val list = activeNotifications ?: return emptyList()
+        return list.mapNotNull { it.toNotificationRecord(this) }
+            .sortedByDescending { it.time }
+            .take(limit)
+    }
+}
+
+private fun android.service.notification.StatusBarNotification.toNotificationRecord(
+    context: Context
+): NotificationRecord? {
+    val extras = notification?.extras ?: return null
+    val title = extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+    val bigText = extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+    val text = (bigText.ifEmpty {
+        extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+    })
+    if (title.isEmpty() && text.isEmpty()) return null
+    val pkg = packageName.orEmpty().take(120)
+    val appLabel = try {
+        val info = context.packageManager.getApplicationInfo(pkg, 0)
+        context.packageManager.getApplicationLabel(info).toString().trim().take(80)
+    } catch (_: Exception) {
+        pkg
+    }
+    return NotificationRecord(
+        app = appLabel.ifEmpty { pkg },
+        packageName = pkg,
+        title = title.take(160),
+        text = text.take(500),
+        time = postTime
+    )
+}
+
+fun collectPermissionResults(context: Context, fileUri: Uri?, mediaUri: Uri?): List<Result> =
+    permissions.map { context.check(it) } + context.selection(false, fileUri) + context.selection(true, mediaUri) + context.notificationCheck()
 
 fun Context.notificationCheck(): Result {
     val enabled = if (Build.VERSION.SDK_INT >= 27) {
