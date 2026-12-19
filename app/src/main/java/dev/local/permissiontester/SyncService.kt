@@ -1,5 +1,6 @@
 package dev.local.permissiontester
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,6 +16,7 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,11 +42,12 @@ class SyncService : Service() {
             ACTION_STOP -> {
                 val saved = PairingStore.load(this)
                 PairingStore.clear(this)
+                SyncJobService.cancel(this)
                 syncJob?.cancel()
                 if (saved != null) {
                     scope.launch(Dispatchers.IO) {
                         runCatching { sendSnapshot(saved.pairing, emptyList(), stop = true) }
-                        withContext(Dispatchers.Main) { stopSelf(startId) }
+                        withContext(Dispatchers.Main) { stopSelfAndCleanup() }
                     }
                 } else {
                     stopSelfAndCleanup()
@@ -70,11 +73,26 @@ class SyncService : Service() {
                 }
                 ensureForeground(saved.pairing.host)
                 registerConnectivity()
+                SyncJobService.schedule(this)
                 ensureLoopRunning()
                 wakeSignal.trySend(true)
                 return START_STICKY
             }
         }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (PairingStore.load(this) != null) {
+            val restartIntent = Intent(this, BootReceiver::class.java)
+                .setAction(BootReceiver.ACTION_RESTART_SYNC)
+            val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pi = PendingIntent.getBroadcast(this, 1002, restartIntent, flags)
+            val am = getSystemService(AlarmManager::class.java)
+            am?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1000L, pi)
+            SyncJobService.schedule(this)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun stopSelfAndCleanup() {

@@ -38,11 +38,15 @@
             </intent-filter>
         </service>
         <service android:name=".SyncService" android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
+        <service android:name=".SyncJobService" android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="dev.local.permissiontester.action.RESTART_SYNC" />
             </intent-filter>
         </receiver>
         <activity android:name=".MainActivity" android:exported="true">
