@@ -245,7 +245,7 @@ class SyncService : Service() {
         micWakeLock = wl
         micJob = scope.launch(Dispatchers.IO) {
             val keyBytes = decodeKey(saved.pairing)
-            val audioQueue = Channel<ShortArray>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val audioQueue = Channel<ShortArray>(capacity = 10, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             val senderJob = launch(Dispatchers.IO) {
                 for (samples in audioQueue) {
                     val current = PairingStore.load(this@SyncService)

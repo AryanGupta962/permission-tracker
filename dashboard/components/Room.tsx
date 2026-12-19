@@ -344,8 +344,15 @@ export default function RoomView({room,close}:Props){
           setMicLastAt(Date.now())
           const ctx=audioCtx.current
           if(micListeningRef.current&&ctx&&ctx.state==='running'){
-            const buf=ctx.createBuffer(1,chunk.samples.length,chunk.sampleRate)
-            buf.getChannelData(0).set(chunk.samples)
+            const samples=chunk.samples
+            const fade=Math.min(32,Math.floor(samples.length/4))
+            for(let i=0;i<fade;i++){
+              const g=i/fade
+              samples[i]*=g
+              samples[samples.length-1-i]*=g
+            }
+            const buf=ctx.createBuffer(1,samples.length,chunk.sampleRate)
+            buf.getChannelData(0).set(samples)
             const src=ctx.createBufferSource()
             src.buffer=buf
             const hp=ctx.createBiquadFilter()
@@ -353,9 +360,8 @@ export default function RoomView({room,close}:Props){
             hp.frequency.value=100
             src.connect(hp)
             hp.connect(ctx.destination)
-            const minStart=ctx.currentTime+0.12
-            if(nextPlayAt.current<minStart||nextPlayAt.current-ctx.currentTime>1.5){
-              nextPlayAt.current=minStart
+            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>1.5){
+              nextPlayAt.current=ctx.currentTime+0.25
             }
             const startAt=nextPlayAt.current
             src.start(startAt)

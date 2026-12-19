@@ -87,8 +87,15 @@ private fun postPacket(pair: Pairing, iv: String, data: String, event: String? =
         connection.setRequestProperty("Authorization", "Bearer ${pair.token}")
         connection.setRequestProperty("Content-Type", "application/json")
         connection.outputStream.use { it.write(packet.toString().toByteArray()) }
-        connection.responseCode
-    } finally { connection.disconnect() }
+        val code = connection.responseCode
+        // Drain and close stream so HttpsURLConnection returns the socket to the keep-alive pool.
+        val stream = if (code < 400) connection.inputStream else connection.errorStream
+        runCatching { stream?.use { it.readBytes() } }
+        code
+    } catch (e: Exception) {
+        connection.disconnect()
+        throw e
+    }
 }
 
 internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<String> = emptySet(), stop: Boolean = false): Int {
