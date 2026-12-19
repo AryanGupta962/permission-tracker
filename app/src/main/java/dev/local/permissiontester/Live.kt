@@ -159,7 +159,7 @@ internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPac
             postPacket(pair, packet.iv, packet.data, "records")
         }
         if (lastCode != 204) return lastCode
-        if (index < packets.lastIndex) delay(60)
+        if (index < packets.lastIndex) delay(20)
     }
     return lastCode
 }

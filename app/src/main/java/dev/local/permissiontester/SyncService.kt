@@ -443,29 +443,31 @@ class SyncService : Service() {
                             "capture" -> {
                                 if (!latest.prefs.camera || cmd.optString("cmd") != "capture") return@listen
                                 val facing = if (cmd.optString("facing") == "front") "front" else "back"
-                                withCommandWakeLock("CamCapture") {
-                                    // Re-assert foreground type when possible before opening camera.
-                                    runCatching {
-                                        ensureForeground(
-                                            latest.pairing.host,
-                                            latest.prefs.mic,
-                                            latest.prefs.location,
-                                            latest.prefs.camera
-                                        )
-                                    }
-                                    when (val result = CameraCapture.captureJpeg(this@SyncService, facing)) {
-                                        is CaptureResult.Success -> {
-                                            val packets = packPhotoPackets(result.bytes, facing, keyBytes, ::encode)
-                                            sendPhotoPackets(saved.pairing, packets) {
-                                                val active = PairingStore.load(this@SyncService)
-                                                active != null &&
-                                                    active.pairing.token == saved.pairing.token &&
-                                                    active.prefs.camera
-                                            }
+                                scope.launch(Dispatchers.IO) {
+                                    withCommandWakeLock("CamCapture") {
+                                        // Re-assert foreground type when possible before opening camera.
+                                        runCatching {
+                                            ensureForeground(
+                                                latest.pairing.host,
+                                                latest.prefs.mic,
+                                                latest.prefs.location,
+                                                latest.prefs.camera
+                                            )
                                         }
-                                        is CaptureResult.Failure -> {
-                                            val errPacket = packPhotoErrorPacket(facing, result.reason, keyBytes, ::encode)
-                                            runCatching { sendPhotoErrorPacket(saved.pairing, errPacket) }
+                                        when (val result = CameraCapture.captureJpeg(this@SyncService, facing)) {
+                                            is CaptureResult.Success -> {
+                                                val packets = packPhotoPackets(result.bytes, facing, keyBytes, ::encode)
+                                                sendPhotoPackets(saved.pairing, packets) {
+                                                    val active = PairingStore.load(this@SyncService)
+                                                    active != null &&
+                                                        active.pairing.token == saved.pairing.token &&
+                                                        active.prefs.camera
+                                                }
+                                            }
+                                            is CaptureResult.Failure -> {
+                                                val errPacket = packPhotoErrorPacket(facing, result.reason, keyBytes, ::encode)
+                                                runCatching { sendPhotoErrorPacket(saved.pairing, errPacket) }
+                                            }
                                         }
                                     }
                                 }
@@ -473,23 +475,26 @@ class SyncService : Service() {
                             "photos" -> {
                                 if (!latest.prefs.photos || cmd.optString("cmd") != "photos") return@listen
                                 val offset = cmd.optInt("offset", 0).coerceAtLeast(0)
-                                val limit = cmd.optInt("limit", DEFAULT_MORE_IMAGES).coerceIn(1, DEFAULT_MORE_IMAGES)
-                                withCommandWakeLock("PhotoLoad") {
-                                    val page = readRecentImagesPage(limit = limit, offset = offset)
-                                    val serialized = page.items.map { it.toJson() }
-                                    val packets = packRecordPackets(
-                                        "photos",
-                                        serialized,
-                                        keyBytes,
-                                        ::encode,
-                                        append = true,
-                                        hasMore = page.hasMore
-                                    )
-                                    sendRecordPackets(saved.pairing, packets) {
-                                        val active = PairingStore.load(this@SyncService)
-                                        active != null &&
-                                            active.pairing.token == saved.pairing.token &&
-                                            active.prefs.photos
+                                val limit = cmd.optInt("limit", DEFAULT_MORE_IMAGES).coerceIn(1, 50)
+                                scope.launch(Dispatchers.IO) {
+                                    withCommandWakeLock("PhotoLoad") {
+                                        val page = readRecentImagesPage(limit = limit, offset = offset)
+                                        val serialized = page.items.map { it.toJson() }
+                                        val packets = packRecordPackets(
+                                            "photos",
+                                            serialized,
+                                            keyBytes,
+                                            ::encode,
+                                            append = true,
+                                            hasMore = page.hasMore,
+                                            nextOffset = page.nextOffset
+                                        )
+                                        sendRecordPackets(saved.pairing, packets) {
+                                            val active = PairingStore.load(this@SyncService)
+                                            active != null &&
+                                                active.pairing.token == saved.pairing.token &&
+                                                active.prefs.photos
+                                        }
                                     }
                                 }
                             }
@@ -505,48 +510,52 @@ class SyncService : Service() {
                                     "photos" -> if (!latest.prefs.photos) return@listen
                                     else -> return@listen
                                 }
-                                withCommandWakeLock("LoadMore") {
-                                    val (serialized, hasMore) = when (kind) {
-                                        "calls" -> {
-                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_CALLS)
-                                                .coerceIn(1, MAX_SHARED_RECORDS)
-                                            val page = readCallLogsPage(limit = limit, offset = offset)
-                                            page.items.map { it.toJson() } to page.hasMore
+                                // Handle pagination off the WebSocket reader loop so commands stay responsive.
+                                scope.launch(Dispatchers.IO) {
+                                    withCommandWakeLock("LoadMore") {
+                                        val (serialized, hasMore, nextOffset) = when (kind) {
+                                            "calls" -> {
+                                                val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_CALLS)
+                                                    .coerceIn(1, 50)
+                                                val page = readCallLogsPage(limit = limit, offset = offset)
+                                                Triple(page.items.map { it.toJson() }, page.hasMore, null)
+                                            }
+                                            "sms" -> {
+                                                val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_SMS)
+                                                    .coerceIn(1, 50)
+                                                val page = readSmsMessagesPage(limit = limit, offset = offset)
+                                                Triple(page.items.map { it.toJson() }, page.hasMore, null)
+                                            }
+                                            "contacts" -> {
+                                                val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_CONTACTS)
+                                                    .coerceIn(1, 50)
+                                                val page = readContactsPage(limit = limit, offset = offset)
+                                                Triple(page.items.map { it.toJson() }, page.hasMore, null)
+                                            }
+                                            else -> {
+                                                val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_IMAGES)
+                                                    .coerceIn(1, 50)
+                                                val page = readRecentImagesPage(limit = limit, offset = offset)
+                                                Triple(page.items.map { it.toJson() }, page.hasMore, page.nextOffset)
+                                            }
                                         }
-                                        "sms" -> {
-                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_SMS)
-                                                .coerceIn(1, MAX_SHARED_RECORDS)
-                                            val page = readSmsMessagesPage(limit = limit, offset = offset)
-                                            page.items.map { it.toJson() } to page.hasMore
-                                        }
-                                        "contacts" -> {
-                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_CONTACTS)
-                                                .coerceIn(1, MAX_SHARED_CONTACTS)
-                                            val page = readContactsPage(limit = limit, offset = offset)
-                                            page.items.map { it.toJson() } to page.hasMore
-                                        }
-                                        else -> {
-                                            val limit = (if (rawLimit > 0) rawLimit else DEFAULT_MORE_IMAGES)
-                                                .coerceIn(1, DEFAULT_MORE_IMAGES)
-                                            val page = readRecentImagesPage(limit = limit, offset = offset)
-                                            page.items.map { it.toJson() } to page.hasMore
-                                        }
-                                    }
-                                    val packets = packRecordPackets(
-                                        kind,
-                                        serialized,
-                                        keyBytes,
-                                        ::encode,
-                                        append = true,
-                                        hasMore = hasMore
-                                    )
-                                    sendRecordPackets(saved.pairing, packets) {
-                                        val active = PairingStore.load(this@SyncService)
-                                        active != null && active.pairing.token == saved.pairing.token && when (kind) {
-                                            "calls" -> active.prefs.calls
-                                            "sms" -> active.prefs.sms
-                                            "contacts" -> active.prefs.contacts
-                                            else -> active.prefs.photos
+                                        val packets = packRecordPackets(
+                                            kind,
+                                            serialized,
+                                            keyBytes,
+                                            ::encode,
+                                            append = true,
+                                            hasMore = hasMore,
+                                            nextOffset = nextOffset
+                                        )
+                                        sendRecordPackets(saved.pairing, packets) {
+                                            val active = PairingStore.load(this@SyncService)
+                                            active != null && active.pairing.token == saved.pairing.token && when (kind) {
+                                                "calls" -> active.prefs.calls
+                                                "sms" -> active.prefs.sms
+                                                "contacts" -> active.prefs.contacts
+                                                else -> active.prefs.photos
+                                            }
                                         }
                                     }
                                 }
@@ -786,15 +795,16 @@ internal suspend fun performSyncPass(
 
         var rejected = false
         val stHasMore = mutableMapOf<String, Boolean?>()
+        val stNextOffset = mutableMapOf<String, Int?>()
         suspend fun syncKind(kind: String, loader: () -> List<String>): Boolean {
             if (rejected || PairingStore.load(context) != saved) return false
             val st = states.getOrPut(kind) { ResourceSyncState() }
             if (kind in approved) {
                 val serialized = withContext(Dispatchers.IO) { loader() }
-                val digest = serialized.joinToString("\n")
+                val digest = (stHasMore[kind]?.toString() ?: "") + "|" + (stNextOffset[kind]?.toString() ?: "") + "|" + serialized.joinToString("\n")
                 if (forceSync || !st.onDashboard || digest != st.lastDigest) {
                     val packets = withContext(Dispatchers.IO) {
-                        packRecordPackets(kind, serialized, keyBytes, ::encode, hasMore = stHasMore[kind])
+                        packRecordPackets(kind, serialized, keyBytes, ::encode, hasMore = stHasMore[kind], nextOffset = stNextOffset[kind])
                     }
                     val code = try {
                         sendRecordPackets(session, packets) { PairingStore.load(context) == saved }
@@ -868,6 +878,7 @@ internal suspend fun performSyncPass(
         if (!rejected && syncKind("photos") {
                 val page = context.readRecentImagesPage(INITIAL_SHARED_IMAGES, offset = 0)
                 stHasMore["photos"] = page.hasMore
+                stNextOffset["photos"] = page.nextOffset
                 page.items.map { it.toJson() }
             }) updatedAny = true
         if (rejected) {

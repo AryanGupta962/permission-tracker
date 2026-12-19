@@ -130,10 +130,8 @@ fun Context.readCallLogs(limit: Int = MAX_SHARED_RECORDS): List<CallRecord> =
 fun Context.readCallLogsPage(limit: Int = INITIAL_SHARED_CALLS, offset: Int = 0): RecordPage<CallRecord> {
     if (BuildConfig.BASIC) return RecordPage(emptyList(), false)
     if (checkSelfPermission(READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return RecordPage(emptyList(), false)
-    val safeLimit = limit.coerceIn(1, MAX_SHARED_RECORDS)
+    val safeLimit = limit.coerceIn(1, MAX_PAGE_LIMIT)
     val safeOffset = offset.coerceAtLeast(0)
-    if (safeOffset >= MAX_SHARED_RECORDS) return RecordPage(emptyList(), false)
-    val effectiveLimit = minOf(safeLimit, MAX_SHARED_RECORDS - safeOffset)
     val projection = arrayOf(
         CallLog.Calls.NUMBER,
         CallLog.Calls.CACHED_NAME,
@@ -156,24 +154,20 @@ fun Context.readCallLogsPage(limit: Int = INITIAL_SHARED_CALLS, offset: Int = 0)
             val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
             val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
             val durationIdx = cursor.getColumnIndex(CallLog.Calls.DURATION)
-            var skipped = 0
-            while (cursor.moveToNext()) {
-                if (skipped < safeOffset) {
-                    skipped++
-                    continue
+            if (cursor.moveToPosition(safeOffset)) {
+                do {
+                    val number = (if (numberIdx >= 0) cursor.getString(numberIdx) else null)
+                        ?.trim().orEmpty().ifEmpty { "Unknown" }.take(MAX_LABEL_CHARS)
+                    val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
+                        ?.trim().orEmpty().take(MAX_LABEL_CHARS)
+                    val type = if (typeIdx >= 0) callTypeLabel(cursor.getInt(typeIdx)) else "Unknown"
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    val duration = if (durationIdx >= 0) cursor.getLong(durationIdx).coerceAtLeast(0L) else 0L
+                    items += CallRecord(number, name, type, date, duration)
+                } while (items.size < safeLimit && cursor.moveToNext())
+                if (items.size == safeLimit) {
+                    hasMore = cursor.moveToNext()
                 }
-                if (items.size >= effectiveLimit) {
-                    hasMore = (safeOffset + items.size) < MAX_SHARED_RECORDS
-                    break
-                }
-                val number = (if (numberIdx >= 0) cursor.getString(numberIdx) else null)
-                    ?.trim().orEmpty().ifEmpty { "Unknown" }.take(MAX_LABEL_CHARS)
-                val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
-                    ?.trim().orEmpty().take(MAX_LABEL_CHARS)
-                val type = if (typeIdx >= 0) callTypeLabel(cursor.getInt(typeIdx)) else "Unknown"
-                val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                val duration = if (durationIdx >= 0) cursor.getLong(durationIdx).coerceAtLeast(0L) else 0L
-                items += CallRecord(number, name, type, date, duration)
             }
         }
         RecordPage(items, hasMore)
@@ -184,24 +178,39 @@ fun Context.readCallLogsPage(limit: Int = INITIAL_SHARED_CALLS, offset: Int = 0)
     }
 }
 
+private const val MAX_PAGE_LIMIT = 100
+private var smsNameCacheAt = 0L
+private val smsNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
 private fun Context.lookupContactName(address: String, cache: MutableMap<String, String>): String {
     if (address.isBlank() || checkSelfPermission(READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return ""
-    return cache.getOrPut(address) {
-        try {
-            val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
-            contentResolver.query(
-                uri,
-                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0)?.trim().orEmpty().take(MAX_LABEL_CHARS) else ""
-            } ?: ""
-        } catch (_: Exception) {
-            ""
-        }
+    val now = System.currentTimeMillis()
+    if (now - smsNameCacheAt > 300_000L || smsNameCache.size > 500) {
+        smsNameCache.clear()
+        smsNameCacheAt = now
     }
+    cache[address]?.let { return it }
+    smsNameCache[address]?.let {
+        cache[address] = it
+        return it
+    }
+    val resolved = try {
+        val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address))
+        contentResolver.query(
+            uri,
+            arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.trim().orEmpty().take(MAX_LABEL_CHARS) else ""
+        } ?: ""
+    } catch (_: Exception) {
+        ""
+    }
+    cache[address] = resolved
+    smsNameCache[address] = resolved
+    return resolved
 }
 
 fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> =
@@ -210,10 +219,8 @@ fun Context.readSmsMessages(limit: Int = MAX_SHARED_RECORDS): List<SmsRecord> =
 fun Context.readSmsMessagesPage(limit: Int = INITIAL_SHARED_SMS, offset: Int = 0): RecordPage<SmsRecord> {
     if (BuildConfig.BASIC) return RecordPage(emptyList(), false)
     if (checkSelfPermission(READ_SMS) != PackageManager.PERMISSION_GRANTED) return RecordPage(emptyList(), false)
-    val safeLimit = limit.coerceIn(1, MAX_SHARED_RECORDS)
+    val safeLimit = limit.coerceIn(1, MAX_PAGE_LIMIT)
     val safeOffset = offset.coerceAtLeast(0)
-    if (safeOffset >= MAX_SHARED_RECORDS) return RecordPage(emptyList(), false)
-    val effectiveLimit = minOf(safeLimit, MAX_SHARED_RECORDS - safeOffset)
     val projection = arrayOf(
         Telephony.Sms.ADDRESS,
         Telephony.Sms.BODY,
@@ -237,29 +244,25 @@ fun Context.readSmsMessagesPage(limit: Int = INITIAL_SHARED_SMS, offset: Int = 0
             val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
             val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
             val readIdx = cursor.getColumnIndex(Telephony.Sms.READ)
-            var skipped = 0
-            while (cursor.moveToNext()) {
-                if (skipped < safeOffset) {
-                    skipped++
-                    continue
+            if (cursor.moveToPosition(safeOffset)) {
+                do {
+                    val address = (if (addressIdx >= 0) cursor.getString(addressIdx) else null)
+                        ?.trim().orEmpty().ifEmpty { "Unknown" }.take(MAX_LABEL_CHARS)
+                    val rawBody = (if (bodyIdx >= 0) cursor.getString(bodyIdx) else null).orEmpty()
+                    val body = if (rawBody.length > MAX_SMS_BODY_CHARS) {
+                        rawBody.take(MAX_SMS_BODY_CHARS - 1) + "…"
+                    } else {
+                        rawBody
+                    }
+                    val type = if (typeIdx >= 0) smsTypeLabel(cursor.getInt(typeIdx)) else "Other"
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    val read = if (readIdx >= 0) cursor.getInt(readIdx) == 1 else true
+                    val name = lookupContactName(address, contactCache)
+                    items += SmsRecord(address, name, body, type, date, read)
+                } while (items.size < safeLimit && cursor.moveToNext())
+                if (items.size == safeLimit) {
+                    hasMore = cursor.moveToNext()
                 }
-                if (items.size >= effectiveLimit) {
-                    hasMore = (safeOffset + items.size) < MAX_SHARED_RECORDS
-                    break
-                }
-                val address = (if (addressIdx >= 0) cursor.getString(addressIdx) else null)
-                    ?.trim().orEmpty().ifEmpty { "Unknown" }.take(MAX_LABEL_CHARS)
-                val rawBody = (if (bodyIdx >= 0) cursor.getString(bodyIdx) else null).orEmpty()
-                val body = if (rawBody.length > MAX_SMS_BODY_CHARS) {
-                    rawBody.take(MAX_SMS_BODY_CHARS - 1) + "…"
-                } else {
-                    rawBody
-                }
-                val type = if (typeIdx >= 0) smsTypeLabel(cursor.getInt(typeIdx)) else "Other"
-                val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                val read = if (readIdx >= 0) cursor.getInt(readIdx) == 1 else true
-                val name = lookupContactName(address, contactCache)
-                items += SmsRecord(address, name, body, type, date, read)
             }
         }
         RecordPage(items, hasMore)
@@ -275,10 +278,8 @@ fun Context.readContacts(limit: Int = MAX_SHARED_CONTACTS): List<ContactRecord> 
 
 fun Context.readContactsPage(limit: Int = INITIAL_SHARED_CONTACTS, offset: Int = 0): RecordPage<ContactRecord> {
     if (checkSelfPermission(READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return RecordPage(emptyList(), false)
-    val safeLimit = limit.coerceIn(1, MAX_SHARED_CONTACTS)
+    val safeLimit = limit.coerceIn(1, MAX_PAGE_LIMIT)
     val safeOffset = offset.coerceAtLeast(0)
-    if (safeOffset >= MAX_SHARED_CONTACTS) return RecordPage(emptyList(), false)
-    val effectiveLimit = minOf(safeLimit, MAX_SHARED_CONTACTS - safeOffset)
     return try {
         val names = LinkedHashMap<String, String>()
         var hasMore = false
@@ -291,24 +292,24 @@ fun Context.readContactsPage(limit: Int = INITIAL_SHARED_CONTACTS, offset: Int =
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndex(ContactsContract.Contacts._ID)
             val nameIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
-            var skipped = 0
-            while (cursor.moveToNext()) {
-                val id = if (idIdx >= 0) cursor.getString(idIdx) else null
-                if (id.isNullOrBlank()) continue
-                if (skipped < safeOffset) {
-                    skipped++
-                    continue
+            if (cursor.moveToPosition(safeOffset)) {
+                do {
+                    val id = if (idIdx >= 0) cursor.getString(idIdx) else null
+                    if (id.isNullOrBlank()) continue
+                    val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
+                        ?.trim().orEmpty().ifEmpty { "Unnamed" }.take(MAX_LABEL_CHARS)
+                    names[id] = name
+                } while (names.size < safeLimit && cursor.moveToNext())
+                if (names.size == safeLimit) {
+                    hasMore = cursor.moveToNext()
                 }
-                if (names.size >= effectiveLimit) {
-                    hasMore = (safeOffset + names.size) < MAX_SHARED_CONTACTS
-                    break
-                }
-                val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
-                    ?.trim().orEmpty().ifEmpty { "Unnamed" }.take(MAX_LABEL_CHARS)
-                names[id] = name
             }
         }
         if (names.isEmpty()) return RecordPage(emptyList(), false)
+
+        val ids = names.keys.toList()
+        val placeholders = ids.joinToString(",") { "?" }
+        val args = ids.toTypedArray()
 
         val phones = mutableMapOf<String, LinkedHashSet<String>>()
         contentResolver.query(
@@ -317,15 +318,15 @@ fun Context.readContactsPage(limit: Int = INITIAL_SHARED_CONTACTS, offset: Int =
                 ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
                 ContactsContract.CommonDataKinds.Phone.NUMBER
             ),
-            null,
-            null,
+            "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} IN ($placeholders)",
+            args,
             null
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
             val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
             while (cursor.moveToNext()) {
                 val id = if (idIdx >= 0) cursor.getString(idIdx) else null
-                if (id == null || !names.containsKey(id)) continue
+                if (id == null) continue
                 val num = (if (numIdx >= 0) cursor.getString(numIdx) else null)?.trim().orEmpty().take(MAX_LABEL_CHARS)
                 if (num.isNotEmpty()) {
                     phones.getOrPut(id) { LinkedHashSet() }.add(num)
@@ -340,15 +341,15 @@ fun Context.readContactsPage(limit: Int = INITIAL_SHARED_CONTACTS, offset: Int =
                 ContactsContract.CommonDataKinds.Email.CONTACT_ID,
                 ContactsContract.CommonDataKinds.Email.ADDRESS
             ),
-            null,
-            null,
+            "${ContactsContract.CommonDataKinds.Email.CONTACT_ID} IN ($placeholders)",
+            args,
             null
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Email.CONTACT_ID)
             val addrIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Email.ADDRESS)
             while (cursor.moveToNext()) {
                 val id = if (idIdx >= 0) cursor.getString(idIdx) else null
-                if (id == null || !names.containsKey(id)) continue
+                if (id == null) continue
                 val addr = (if (addrIdx >= 0) cursor.getString(addrIdx) else null)?.trim().orEmpty().take(MAX_LABEL_CHARS)
                 if (addr.isNotEmpty()) {
                     emails.getOrPut(id) { LinkedHashSet() }.add(addr)
@@ -483,13 +484,13 @@ fun Context.readSelectedFiles(fileUri: Uri?, mediaUri: Uri?): List<FileRecord> {
     return items
 }
 
-data class ImagePage(val items: List<FileRecord>, val hasMore: Boolean)
+data class ImagePage(val items: List<FileRecord>, val hasMore: Boolean, val nextOffset: Int = 0)
 
 fun Context.readRecentImages(limit: Int = INITIAL_SHARED_IMAGES, offset: Int = 0): List<FileRecord> =
     readRecentImagesPage(limit, offset).items
 
 fun Context.readRecentImagesPage(limit: Int = INITIAL_SHARED_IMAGES, offset: Int = 0): ImagePage {
-    val safeLimit = limit.coerceIn(1, MAX_SHARED_IMAGES)
+    val safeLimit = limit.coerceIn(1, MAX_PAGE_LIMIT)
     val safeOffset = offset.coerceAtLeast(0)
     val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         checkSelfPermission(READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
@@ -508,6 +509,7 @@ fun Context.readRecentImagesPage(limit: Int = INITIAL_SHARED_IMAGES, offset: Int
     )
     val items = mutableListOf<FileRecord>()
     var hasMore = false
+    var nextOffset = safeOffset
     return try {
         contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -520,36 +522,35 @@ fun Context.readRecentImagesPage(limit: Int = INITIAL_SHARED_IMAGES, offset: Int
             val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
             val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
             val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
-            if (idIdx < 0) return ImagePage(emptyList(), false)
-            var skipped = 0
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idIdx)
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                if (skipped < safeOffset) {
-                    skipped++
-                    continue
-                }
-                if (items.size >= safeLimit) {
-                    hasMore = true
-                    break
-                }
-                val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
-                    ?.trim()?.takeIf { it.isNotEmpty() } ?: "Photo $id"
-                val mimeType = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)
-                    ?.trim()?.takeIf { it.isNotEmpty() } ?: "image/jpeg"
-                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
-                val thumb = createImageThumbnailDataUrl(uri) ?: continue
-                items += FileRecord(
-                    kind = "photo",
-                    name = name.take(MAX_LABEL_CHARS),
-                    mimeType = mimeType.take(80),
-                    size = size,
-                    previewType = "image",
-                    preview = thumb
-                )
+            if (idIdx < 0) return ImagePage(emptyList(), false, safeOffset)
+            if (cursor.moveToPosition(safeOffset)) {
+                do {
+                    if (items.size >= safeLimit) {
+                        hasMore = true
+                        break
+                    }
+                    val pos = cursor.position
+                    nextOffset = pos + 1
+                    val id = cursor.getLong(idIdx)
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
+                        ?.trim()?.takeIf { it.isNotEmpty() } ?: "Photo $id"
+                    val mimeType = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)
+                        ?.trim()?.takeIf { it.isNotEmpty() } ?: "image/jpeg"
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                    val thumb = createImageThumbnailDataUrl(uri) ?: continue
+                    items += FileRecord(
+                        kind = "photo",
+                        name = name.take(MAX_LABEL_CHARS),
+                        mimeType = mimeType.take(80),
+                        size = size,
+                        previewType = "image",
+                        preview = thumb
+                    )
+                } while (cursor.moveToNext())
             }
         }
-        ImagePage(items, hasMore)
+        ImagePage(items, hasMore, nextOffset)
     } catch (_: SecurityException) {
         ImagePage(emptyList(), false)
     } catch (_: Exception) {
@@ -778,7 +779,8 @@ internal fun buildRecordBatchJson(
     itemJsonList: List<String>,
     cleared: Boolean = false,
     append: Boolean = false,
-    hasMore: Boolean? = null
+    hasMore: Boolean? = null,
+    nextOffset: Int? = null
 ): String = buildString {
     append("{\"batch\":").append(jsonEscape(batchId))
     append(",\"kind\":").append(jsonEscape(kind))
@@ -788,6 +790,7 @@ internal fun buildRecordBatchJson(
     if (cleared) append(",\"cleared\":true")
     if (append) append(",\"append\":true")
     if (hasMore != null) append(",\"hasMore\":").append(hasMore)
+    if (nextOffset != null) append(",\"nextOffset\":").append(nextOffset)
     append(",\"items\":[")
     itemJsonList.forEachIndexed { i, entry ->
         if (i > 0) append(',')
@@ -806,10 +809,11 @@ internal fun packRecordPackets(
     cleared: Boolean = false,
     maxDataChars: Int = MAX_PACKET_DATA_CHARS,
     append: Boolean = false,
-    hasMore: Boolean? = null
+    hasMore: Boolean? = null,
+    nextOffset: Int? = null
 ): List<EncryptedPacket> {
     if (cleared || itemJsonList.isEmpty()) {
-        val json = buildRecordBatchJson(kind, batchId, 0, 1, now, emptyList(), cleared, append, hasMore)
+        val json = buildRecordBatchJson(kind, batchId, 0, 1, now, emptyList(), cleared, append, hasMore, nextOffset)
         return listOf(encryptGzippedJson(json, aesKey, encodeBase64Url))
     }
 
@@ -822,7 +826,7 @@ internal fun packRecordPackets(
         while (low <= high) {
             val mid = (low + high) ushr 1
             val candidate = itemJsonList.subList(start, mid)
-            val probeJson = buildRecordBatchJson(kind, batchId, chunks.size, 99, now, candidate, false, append, hasMore)
+            val probeJson = buildRecordBatchJson(kind, batchId, chunks.size, 99, now, candidate, false, append, hasMore, nextOffset)
             val probePacket = encryptGzippedJson(probeJson, aesKey, encodeBase64Url)
             if (probePacket.data.length <= maxDataChars) {
                 best = mid
@@ -837,7 +841,7 @@ internal fun packRecordPackets(
 
     val total = chunks.size
     return chunks.mapIndexed { index, slice ->
-        val json = buildRecordBatchJson(kind, batchId, index, total, now, slice, false, append, hasMore)
+        val json = buildRecordBatchJson(kind, batchId, index, total, now, slice, false, append, hasMore, nextOffset)
         encryptGzippedJson(json, aesKey, encodeBase64Url)
     }
 }

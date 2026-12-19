@@ -137,7 +137,19 @@ export default function RoomView({room,close}:Props){
   const lastRecordTime=useRef<Record<RecordKind,number>>({
     calls:0,sms:0,contacts:0,location:0,notifications:0,files:0,photos:0
   })
-  const batches=useRef(new Map<string,{total:number;time:number;append:boolean;hasMore?:boolean;chunks:(unknown[]|undefined)[]}>())
+  const lastClearTime=useRef<Record<RecordKind,number>>({
+    calls:0,sms:0,contacts:0,location:0,notifications:0,files:0,photos:0
+  })
+  const photoNextOffset=useRef(0)
+  const callsRef=useRef<CallRecord[]>([])
+  const smsRef=useRef<SmsRecord[]>([])
+  const contactsRef=useRef<ContactRecord[]>([])
+  const photosRef=useRef<FileRecord[]>([])
+  callsRef.current=calls?.items??[]
+  smsRef.current=sms?.items??[]
+  contactsRef.current=contacts?.items??[]
+  photosRef.current=photos?.items??[]
+  const batches=useRef(new Map<string,{total:number;time:number;append:boolean;hasMore?:boolean;nextOffset?:number;chunks:(unknown[]|undefined)[]}>())
   const photoBatches=useRef(new Map<string,{facing:'front'|'back';time:number;total:number;chunks:(Uint8Array|undefined)[]}>())
   const captureTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
   const morePhotosTimer=useRef<ReturnType<typeof setTimeout>|null>(null)
@@ -149,27 +161,32 @@ export default function RoomView({room,close}:Props){
   function applyFeed(kind:RecordKind,value:unknown[]|null,time:number){
     if(kind==='calls'){
       setCalls(value?{items:value as CallRecord[],time}:null)
-      if(!value){setHasMore(h=>({...h,calls:false}));setLoadingMore(l=>({...l,calls:false}))}
+      if(!value){callsRef.current=[];setHasMore(h=>({...h,calls:false}));setLoadingMore(l=>({...l,calls:false}))}
     }else if(kind==='sms'){
       setSms(value?{items:value as SmsRecord[],time}:null)
-      if(!value){setHasMore(h=>({...h,sms:false}));setLoadingMore(l=>({...l,sms:false}))}
+      if(!value){smsRef.current=[];setHasMore(h=>({...h,sms:false}));setLoadingMore(l=>({...l,sms:false}))}
     }else if(kind==='contacts'){
       setContacts(value?{items:value as ContactRecord[],time}:null)
-      if(!value){setHasMore(h=>({...h,contacts:false}));setLoadingMore(l=>({...l,contacts:false}))}
+      if(!value){contactsRef.current=[];setHasMore(h=>({...h,contacts:false}));setLoadingMore(l=>({...l,contacts:false}))}
     }else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
     else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
     else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
     else if(kind==='photos'){
       setPhotos(value?{items:value as FileRecord[],time}:null)
-      if(!value){setPhotosHasMore(false);setLoadingMorePhotos(false)}
+      if(!value){photosRef.current=[];photoNextOffset.current=0;setPhotosHasMore(false);setLoadingMorePhotos(false)}
     }
   }
 
   function revokeFeed(kind:RecordKind,time:number){
     if(time<lastRecordTime.current[kind])return
     lastRecordTime.current[kind]=time
+    lastClearTime.current[kind]=time
     for(const key of batches.current.keys()){
       if(key.startsWith(kind+':'))batches.current.delete(key)
+    }
+    if(kind==='photos'&&morePhotosTimer.current){clearTimeout(morePhotosTimer.current);morePhotosTimer.current=null}
+    if((kind==='calls'||kind==='sms'||kind==='contacts')&&moreTimers.current[kind]){
+      clearTimeout(moreTimers.current[kind]!);delete moreTimers.current[kind]
     }
     applyFeed(kind,null,time)
   }
@@ -178,6 +195,11 @@ export default function RoomView({room,close}:Props){
     setCalls(null)
     setSms(null)
     setContacts(null)
+    callsRef.current=[]
+    smsRef.current=[]
+    contactsRef.current=[]
+    photosRef.current=[]
+    photoNextOffset.current=0
     setLocations(null)
     setNotifications(null)
     setFiles(null)
@@ -358,83 +380,115 @@ export default function RoomView({room,close}:Props){
         try{
           const chunk=await decryptRecords(room.aes,packet) as {
             batch:string;kind:string;index:number;total:number;time:number;cleared:boolean;
-            append?:boolean;hasMore?:boolean;items:unknown[]
+            append?:boolean;hasMore?:boolean;nextOffset?:number;items:unknown[]
           }
           if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
           const kind=chunk.kind as RecordKind
-          if(chunk.time<=lastRecordTime.current[kind])return
+          if(chunk.time<=lastClearTime.current[kind])return
           if(chunk.cleared){
             revokeFeed(kind,chunk.time)
             return
           }
-          if(batches.current.size>100)batches.current.clear()
           const key=kind+':'+chunk.batch
           let entry=batches.current.get(key)
+          // Ignore stale non-append page-0 batches unless they belong to an already-active batch.
+          if(!entry&&!chunk.append&&chunk.time<=lastRecordTime.current[kind])return
+          if(batches.current.size>100)batches.current.clear()
           if(entry&&(entry.total!==chunk.total||entry.time!==chunk.time))return
           if(!entry){
-            entry={total:chunk.total,time:chunk.time,append:Boolean(chunk.append),hasMore:chunk.hasMore,chunks:Array(chunk.total).fill(undefined)}
+            entry={total:chunk.total,time:chunk.time,append:Boolean(chunk.append),hasMore:chunk.hasMore,nextOffset:chunk.nextOffset,chunks:Array(chunk.total).fill(undefined)}
             batches.current.set(key,entry)
           }
           entry.chunks[chunk.index]=chunk.items
           if(entry.chunks.every(Boolean)){
             batches.current.delete(key)
-            lastRecordTime.current[kind]=entry.time
+            if(entry.time>lastRecordTime.current[kind])lastRecordTime.current[kind]=entry.time
             const mergedItems=entry.chunks.flat()
             if(kind==='photos'){
               const incoming=mergedItems as FileRecord[]
               const photoKey=(p:FileRecord)=>p.name+'|'+p.size
+              const existing=photosRef.current
               if(entry.append){
                 if(morePhotosTimer.current){clearTimeout(morePhotosTimer.current);morePhotosTimer.current=null}
                 setLoadingMorePhotos(false)
                 setPhotosHasMore(Boolean(entry.hasMore))
-                setPhotos(prev=>{
-                  const existing=prev?.items??[]
-                  const seen=new Set(existing.map(photoKey))
-                  const extras=incoming.filter(p=>!seen.has(photoKey(p)))
-                  return {items:[...existing,...extras],time:entry!.time}
-                })
+                const seen=new Set(existing.map(photoKey))
+                const extras=incoming.filter(p=>!seen.has(photoKey(p)))
+                const next=[...existing,...extras]
+                photoNextOffset.current=entry.nextOffset??(photoNextOffset.current+incoming.length)
+                photosRef.current=next
+                setPhotos({items:next,time:entry.time})
+              }else if(incoming.length===0){
+                photosRef.current=[]
+                photoNextOffset.current=0
+                setPhotosHasMore(false)
+                setPhotos({items:[],time:entry.time})
+              }else if(existing.length===0){
+                photosRef.current=incoming
+                photoNextOffset.current=entry.nextOffset??incoming.length
+                if(entry.hasMore!==undefined)setPhotosHasMore(Boolean(entry.hasMore))
+                setPhotos({items:incoming,time:entry.time})
               }else{
-                setPhotos(prev=>{
-                  const existing=prev?.items??[]
-                  const seen=new Set(incoming.map(photoKey))
-                  const kept=existing.filter(p=>!seen.has(photoKey(p)))
-                  const next=[...incoming,...kept]
-                  if(kept.length===0&&entry!.hasMore!==undefined){
-                    setPhotosHasMore(entry!.hasMore)
-                  }else if(entry!.hasMore===true){
-                    setPhotosHasMore(true)
-                  }
-                  return {items:next,time:entry!.time}
-                })
+                const topKey=photoKey(incoming[0])
+                const existingIdx=existing.findIndex(p=>photoKey(p)===topKey)
+                let next:FileRecord[]
+                if(existingIdx===0){
+                  next=existing
+                }else if(existingIdx>0){
+                  // Top photos were deleted on the phone; drop the stale leading items.
+                  next=existing.slice(existingIdx)
+                  photoNextOffset.current=Math.max(incoming.length,photoNextOffset.current-existingIdx)
+                }else{
+                  // New photo(s) added at the top of the gallery.
+                  const seen=new Set(existing.map(photoKey))
+                  const fresh=incoming.filter(p=>!seen.has(photoKey(p)))
+                  next=[...fresh,...existing]
+                  photoNextOffset.current+=fresh.length
+                }
+                photosRef.current=next
+                setPhotos({items:next,time:entry.time})
               }
             }else if(kind==='calls'||kind==='sms'||kind==='contacts'){
+              const pageSize=kind==='calls'?20:kind==='sms'?10:5
               const keyOf=(item:unknown)=>{
                 if(kind==='calls'){const c=item as CallRecord;return `${c.date}|${c.number}|${c.duration}|${c.type}`}
                 if(kind==='sms'){const m=item as SmsRecord;return `${m.date}|${m.address}|${m.type}|${m.body}`}
                 const c=item as ContactRecord;return `${c.name}|${c.numbers.join(',')}|${c.emails.join(',')}`
               }
-              const merge=(prev:unknown[]|undefined)=>{
-                const existing=prev??[]
-                if(entry!.append){
-                  const seen=new Set(existing.map(keyOf))
-                  return [...existing,...mergedItems.filter(item=>!seen.has(keyOf(item)))]
-                }
-                const seen=new Set(mergedItems.map(keyOf))
-                const kept=existing.filter(item=>!seen.has(keyOf(item)))
-                if(kept.length===0&&entry!.hasMore!==undefined){
-                  setHasMore(h=>({...h,[kind]:Boolean(entry!.hasMore)}))
-                }
-                return [...mergedItems,...kept]
-              }
+              const existing=kind==='calls'?callsRef.current:kind==='sms'?smsRef.current:contactsRef.current
+              let next:unknown[]
               if(entry.append){
                 const timer=moreTimers.current[kind]
                 if(timer){clearTimeout(timer);delete moreTimers.current[kind]}
                 setLoadingMore(l=>({...l,[kind]:false}))
                 setHasMore(h=>({...h,[kind]:Boolean(entry!.hasMore)}))
+                const seen=new Set(existing.map(keyOf))
+                next=[...existing,...mergedItems.filter(item=>!seen.has(keyOf(item)))]
+              }else if(mergedItems.length===0){
+                next=[]
+                setHasMore(h=>({...h,[kind]:false}))
+              }else if(mergedItems.length<pageSize){
+                // Full list fits on page 0; replace completely so deleted items vanish.
+                next=mergedItems
+                setHasMore(h=>({...h,[kind]:Boolean(entry!.hasMore)}))
+              }else{
+                const seen=new Set(mergedItems.map(keyOf))
+                let older:unknown[]
+                if(kind==='calls'||kind==='sms'){
+                  const oldestDate=Math.min(...mergedItems.map(x=>(x as {date:number}).date))
+                  older=existing.filter(item=>(item as {date:number}).date<oldestDate&&!seen.has(keyOf(item)))
+                }else{
+                  const lastName=(mergedItems[mergedItems.length-1] as ContactRecord).name
+                  older=existing.filter(item=>(item as ContactRecord).name.localeCompare(lastName,undefined,{sensitivity:'base'})>0&&!seen.has(keyOf(item)))
+                }
+                next=[...mergedItems,...older]
+                if(older.length===0&&entry.hasMore!==undefined){
+                  setHasMore(h=>({...h,[kind]:Boolean(entry!.hasMore)}))
+                }
               }
-              if(kind==='calls')setCalls(prev=>({items:merge(prev?.items) as CallRecord[],time:entry!.time}))
-              else if(kind==='sms')setSms(prev=>({items:merge(prev?.items) as SmsRecord[],time:entry!.time}))
-              else setContacts(prev=>({items:merge(prev?.items) as ContactRecord[],time:entry!.time}))
+              if(kind==='calls'){callsRef.current=next as CallRecord[];setCalls({items:next as CallRecord[],time:entry.time})}
+              else if(kind==='sms'){smsRef.current=next as SmsRecord[];setSms({items:next as SmsRecord[],time:entry.time})}
+              else{contactsRef.current=next as ContactRecord[];setContacts({items:next as ContactRecord[],time:entry.time})}
             }else{
               applyFeed(kind,mergedItems,entry.time)
             }
@@ -652,7 +706,7 @@ export default function RoomView({room,close}:Props){
     if(loadingMorePhotos||!online||!photos)return
     setLoadingMorePhotos(true)
     try{
-      await sendMorePhotos(room,photos.items.length,1)
+      await sendMorePhotos(room,Math.max(photos.items.length,photoNextOffset.current),1)
       if(morePhotosTimer.current)clearTimeout(morePhotosTimer.current)
       morePhotosTimer.current=setTimeout(()=>{
         morePhotosTimer.current=null

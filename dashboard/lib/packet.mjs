@@ -93,7 +93,7 @@ export async function decryptRecords(key,packet){
   const compressed=await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(packet.iv)},key,decode(packet.data))
   const raw=await gunzip(new Uint8Array(compressed))
   const payload=JSON.parse(new TextDecoder().decode(raw))
-  const {batch,kind,index,total,time,cleared=false,append=false,hasMore,items}=payload||{}
+  const {batch,kind,index,total,time,cleared=false,append=false,hasMore,nextOffset,items}=payload||{}
   if(typeof batch!=='string'||!batch||batch.length>64)throw new Error('Invalid batch')
   if(!RECORD_KINDS.includes(kind))throw new Error('Invalid record kind')
   if(!Number.isSafeInteger(index)||!Number.isSafeInteger(total)||total<1||total>80||index<0||index>=total)
@@ -102,6 +102,7 @@ export async function decryptRecords(key,packet){
   if(typeof cleared!=='boolean'||typeof append!=='boolean'||!Array.isArray(items)||items.length>200)
     throw new Error('Invalid items')
   if(hasMore!==undefined&&typeof hasMore!=='boolean')throw new Error('Invalid hasMore')
+  if(nextOffset!==undefined&&(!Number.isSafeInteger(nextOffset)||nextOffset<0))throw new Error('Invalid nextOffset')
   if(cleared&&(total!==1||items.length!==0))throw new Error('Invalid clear')
   const valid=kind==='calls'
     ?items.every(x=>x&&typeof x==='object'&&typeof x.number==='string'&&typeof x.name==='string'&&
@@ -127,6 +128,7 @@ export async function decryptRecords(key,packet){
   const out={batch,kind,index,total,time,cleared,items}
   if(append)out.append=true
   if(hasMore!==undefined)out.hasMore=hasMore
+  if(nextOffset!==undefined)out.nextOffset=nextOffset
   return out
 }
 
