@@ -66,9 +66,19 @@ class RecordsTest {
         assertTrue(contact.contains("\"+15551234\""))
         assertTrue(contact.contains("\"alex@example.com\""))
 
-        val location = LocationRecord(28.6139, 77.209, 25.0, "network", 1700000000003L).toJson()
+        val location = LocationRecord(28.6139, 77.209, 25.0, "gps", 1700000000003L).toJson()
         assertTrue(location.contains("\"latitude\":28.6139"))
-        assertTrue(location.contains("\"provider\":\"network\""))
+        assertTrue(location.contains("\"provider\":\"gps\""))
+
+        // Coarse network fix shortly after an accurate GPS fix must not replace it.
+        val t0 = 1_700_000_000_000L
+        assertFalse(shouldReplaceLocation(t0, 6f, "gps", t0 + 10_000L, 250f, "network"))
+        // More accurate GPS fix replaces a coarse network fix even if slightly older.
+        assertTrue(shouldReplaceLocation(t0 + 10_000L, 250f, "network", t0, 8f, "gps"))
+        // Much newer fix (>2 min) replaces a stale GPS fix.
+        assertTrue(shouldReplaceLocation(t0, 6f, "gps", t0 + 180_000L, 250f, "network"))
+        // Newer fix from the same provider replaces the older one.
+        assertTrue(shouldReplaceLocation(t0, 6f, "gps", t0 + 5_000L, 65f, "gps"))
 
         val notif = NotificationRecord("Messages", "com.android.mms", "Sam", "Hi\nthere", 1700000000004L).toJson()
         assertTrue(notif.contains("\"app\":\"Messages\""))

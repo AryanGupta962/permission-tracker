@@ -19,7 +19,7 @@ val permissions = buildList {
         add(Permission("SMS", READ_SMS))
     }
     add(Permission("Contacts", READ_CONTACTS))
-    add(Permission("Approximate location", ACCESS_COARSE_LOCATION, PackageManager.FEATURE_LOCATION))
+    add(Permission("Precise location", ACCESS_FINE_LOCATION, PackageManager.FEATURE_LOCATION))
     add(Permission("Camera", CAMERA, PackageManager.FEATURE_CAMERA_ANY))
     add(Permission("Microphone", RECORD_AUDIO, PackageManager.FEATURE_MICROPHONE))
     add(
@@ -36,13 +36,18 @@ fun Context.check(item: Permission): Result {
     val granted = checkSelfPermission(item.id) == PackageManager.PERMISSION_GRANTED ||
         (Build.VERSION.SDK_INT >= 34 && item.id == READ_MEDIA_IMAGES &&
             checkSelfPermission(READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+    val approxOnly = item.id == ACCESS_FINE_LOCATION && !granted &&
+        checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val approxOnly = item.id == ACCESS_FINE_LOCATION && !granted &&
+        checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     val blocked = if (granted || !supported) null else try {
         packageManager.isPermissionRevokedByPolicy(item.id, packageName)
     } catch (_: SecurityException) { null }
     val status = permissionStatus(supported, granted, blocked)
-    val detail = when (status) {
-        Status.RESTRICTED -> "Android reports a device policy restriction."
-        Status.UNSUPPORTED -> "Device reports no matching hardware."
+    val detail = when {
+        status == Status.RESTRICTED -> "Android reports a device policy restriction."
+        status == Status.UNSUPPORTED -> "Device reports no matching hardware."
+        approxOnly -> "Approximate only — tap Request and choose Precise"
         else -> item.id.substringAfterLast('.')
     }
     return Result(item.name, status, detail)

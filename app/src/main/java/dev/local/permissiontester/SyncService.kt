@@ -1,6 +1,7 @@
 package dev.local.permissiontester
 
 import android.Manifest.permission.ACCESS_COARSE_LOCATION
+import android.Manifest.permission.ACCESS_FINE_LOCATION
 import android.Manifest.permission.CAMERA
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.AlarmManager
@@ -180,7 +181,8 @@ class SyncService : Service() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val micGranted = checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-            val locGranted = checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val locGranted = checkSelfPermission(ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
             val camGranted = checkSelfPermission(CAMERA) == PackageManager.PERMISSION_GRANTED
             var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             if (includeMic && micGranted) fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -207,7 +209,8 @@ class SyncService : Service() {
                 }
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val locGranted = checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val locGranted = checkSelfPermission(ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
             val fgsType = if (includeLocation && locGranted) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {

@@ -101,7 +101,6 @@ export default function RoomView({room,close}:Props){
   const [contacts,setContacts]=useState<RecordFeed<ContactRecord>|null>(null)
   const [locations,setLocations]=useState<RecordFeed<LocationRecord>|null>(null)
   const [notifications,setNotifications]=useState<RecordFeed<NotificationRecord>|null>(null)
-  const [files,setFiles]=useState<RecordFeed<FileRecord>|null>(null)
   const [photos,setPhotos]=useState<RecordFeed<FileRecord>|null>(null)
   const [photosHasMore,setPhotosHasMore]=useState(false)
   const [loadingMorePhotos,setLoadingMorePhotos]=useState(false)
@@ -171,7 +170,7 @@ export default function RoomView({room,close}:Props){
       if(!value){contactsRef.current=[];setHasMore(h=>({...h,contacts:false}));setLoadingMore(l=>({...l,contacts:false}))}
     }else if(kind==='location')setLocations(value?{items:value as LocationRecord[],time}:null)
     else if(kind==='notifications')setNotifications(value?{items:value as NotificationRecord[],time}:null)
-    else if(kind==='files')setFiles(value?{items:value as FileRecord[],time}:null)
+    else if(kind==='files')return
     else if(kind==='photos'){
       setPhotos(value?{items:value as FileRecord[],time}:null)
       if(!value){photosRef.current=[];photoNextOffset.current=0;setPhotosHasMore(false);setLoadingMorePhotos(false)}
@@ -203,7 +202,6 @@ export default function RoomView({room,close}:Props){
     photoNextOffset.current=0
     setLocations(null)
     setNotifications(null)
-    setFiles(null)
     setPhotos(null)
     setPhotosHasMore(false)
     setLoadingMorePhotos(false)
@@ -728,7 +726,6 @@ export default function RoomView({room,close}:Props){
     {id:'contacts',label:`Contacts${contacts?` (${contacts.items.length})`:''}`},
     {id:'location',label:`Location${locations&&locations.items.length?' ●':''}`},
     {id:'notifications',label:`Notifications${notifications?` (${notifications.items.length})`:''}`},
-    {id:'files',label:`Files & Media${files?` (${files.items.length})`:''}`},
     {id:'photos',label:`Photos${photos?` (${photos.items.length})`:''}`},
     {id:'mic',label:`Microphone${micActive?' ●':''}`},
     {id:'camera',label:`Camera${capturedPhotos.length?` (${capturedPhotos.length})`:''}`}
@@ -878,10 +875,10 @@ export default function RoomView({room,close}:Props){
         </>)}
         {tab==='location'&&(!locations?<div className="summary">
           <h3>Location not shared</h3>
-          <p>Grant Approximate location permission on the phone and keep Location enabled in Live dashboard.</p>
+          <p>Grant Precise location permission on the phone and keep Location enabled in Live dashboard.</p>
         </div>:locations.items.length===0?<div className="summary">
           <h3>No cached location yet</h3>
-          <p>Location permission is granted, but the phone reported no last known location yet.</p>
+          <p>Location permission is granted, but the phone has not reported a GPS fix yet.</p>
         </div>:locations.items.map((loc,i)=><div className="summary" key={i}>
           <div className="bar-inline">
             <strong>{loc.latitude.toFixed(5)}, {loc.longitude.toFixed(5)}</strong>
@@ -920,20 +917,6 @@ export default function RoomView({room,close}:Props){
               </div>}
             />}
         </>)}
-        {tab==='files'&&(!files?<div className="summary">
-          <h3>No files or media shared</h3>
-          <p>Select a File or Photo/Video on the phone and keep Selected File / Photo &amp; Video enabled in Live dashboard.</p>
-        </div>:files.items.length===0?<div className="summary">
-          <p>No readable file or media item is currently selected.</p>
-        </div>:files.items.map((f,i)=><div className="record" key={i}>
-          <div className="bar-inline">
-            <strong>{f.name}</strong>
-            <span className="badge">{f.kind==='media'?'Photo / Video':'File'}</span>
-          </div>
-          <small className="meta">{f.mimeType} · {formatSize(f.size)}</small>
-          {f.previewType==='image'&&f.preview.startsWith('data:image/')&&<img className="file-thumb" src={f.preview} alt={f.name}/>}
-          {f.previewType==='text'&&f.preview&&<blockquote className="file-snippet">{f.preview}</blockquote>}
-        </div>))}
         {tab==='photos'&&(!photos?<div className="summary">
           <h3>Recent photos not shared</h3>
           <p>Grant Photos / storage permission on the phone and enable <em>Recent photos</em> in Live dashboard.</p>

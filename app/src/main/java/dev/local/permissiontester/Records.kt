@@ -1,6 +1,7 @@
 package dev.local.permissiontester
 
 import android.Manifest.permission.ACCESS_COARSE_LOCATION
+import android.Manifest.permission.ACCESS_FINE_LOCATION
 import android.Manifest.permission.READ_CALL_LOG
 import android.Manifest.permission.READ_CONTACTS
 import android.Manifest.permission.READ_EXTERNAL_STORAGE
@@ -374,26 +375,67 @@ fun Context.readContactsPage(limit: Int = INITIAL_SHARED_CONTACTS, offset: Int =
     }
 }
 
+internal fun shouldReplaceLocation(
+    currentTime: Long,
+    currentAccuracy: Float,
+    currentProvider: String,
+    candidateTime: Long,
+    candidateAccuracy: Float,
+    candidateProvider: String
+): Boolean {
+    val timeDelta = candidateTime - currentTime
+    val twoMinutes = 2 * 60 * 1000L
+    if (timeDelta > twoMinutes) return true
+    if (timeDelta < -twoMinutes) return false
+
+    val currAcc = if (currentAccuracy > 0f) currentAccuracy else Float.MAX_VALUE
+    val candAcc = if (candidateAccuracy > 0f) candidateAccuracy else Float.MAX_VALUE
+    val accuracyDelta = candAcc - currAcc
+
+    if (accuracyDelta < 0f) return true
+    if (timeDelta > 0L && accuracyDelta <= 50f) return true
+    if (timeDelta > 0L && currentProvider == candidateProvider) return true
+    return false
+}
+
+private fun isBetterLocation(candidate: Location, current: Location?): Boolean {
+    if (current == null) return true
+    return shouldReplaceLocation(
+        currentTime = current.time,
+        currentAccuracy = current.accuracy,
+        currentProvider = current.provider.orEmpty(),
+        candidateTime = candidate.time,
+        candidateAccuracy = candidate.accuracy,
+        candidateProvider = candidate.provider.orEmpty()
+    )
+}
+
 object LocationTracker {
     @Volatile
     var latest: Location? = null
         private set
 
     private var registered = false
+    private var registeredFine = false
     private var listener: LocationListener? = null
 
     @Synchronized
     fun start(context: Context, onUpdate: () -> Unit) {
-        if (context.checkSelfPermission(ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        val hasFine = context.checkSelfPermission(ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = context.checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
             stop(context)
             return
         }
-        if (registered) return
+        if (registered && (!hasFine || registeredFine)) return
+        if (registered) stop(context)
         val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         val locListener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                latest = location
-                onUpdate()
+                if (isBetterLocation(location, latest)) {
+                    latest = location
+                    onUpdate()
+                }
             }
 
             @Deprecated("Deprecated in Java")
@@ -402,16 +444,22 @@ object LocationTracker {
             override fun onProviderDisabled(provider: String) {}
         }
         val providers = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
-            add(LocationManager.NETWORK_PROVIDER)
-            add(LocationManager.GPS_PROVIDER)
+            if (hasFine) {
+                add(LocationManager.GPS_PROVIDER)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+            }
         }.distinct()
 
         var anyStarted = false
         for (provider in providers) {
             try {
                 if (manager.isProviderEnabled(provider)) {
-                    manager.requestLocationUpdates(provider, 5_000L, 0f, locListener, Looper.getMainLooper())
+                    val intervalMs = if (provider == LocationManager.NETWORK_PROVIDER) 10_000L else 2_000L
+                    manager.requestLocationUpdates(provider, intervalMs, 0f, locListener, Looper.getMainLooper())
                     anyStarted = true
                 }
             } catch (_: SecurityException) {
@@ -421,6 +469,7 @@ object LocationTracker {
         if (anyStarted) {
             listener = locListener
             registered = true
+            registeredFine = hasFine
         }
     }
 
@@ -431,16 +480,25 @@ object LocationTracker {
         runCatching { manager?.removeUpdates(currentListener) }
         listener = null
         registered = false
+        registeredFine = false
     }
 }
 
 fun Context.readLastLocation(): List<LocationRecord> {
-    if (checkSelfPermission(ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return emptyList()
+    val hasFine = checkSelfPermission(ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val hasCoarse = checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    if (!hasFine && !hasCoarse) return emptyList()
     return try {
         val manager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return emptyList()
-        val providers = manager.getProviders(true).ifEmpty {
-            listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, LocationManager.GPS_PROVIDER)
-        }
+        val providers = buildList {
+            if (hasFine) {
+                add(LocationManager.GPS_PROVIDER)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            }
+            addAll(manager.getProviders(true))
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }.distinct()
         var best: Location? = LocationTracker.latest
         for (provider in providers) {
             val loc = try {
@@ -450,7 +508,7 @@ fun Context.readLastLocation(): List<LocationRecord> {
             } catch (_: Exception) {
                 null
             } ?: continue
-            if (best == null || loc.time > best.time) {
+            if (isBetterLocation(loc, best)) {
                 best = loc
             }
         }

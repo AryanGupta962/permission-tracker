@@ -28,8 +28,8 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.max
 
-private const val MAX_CAPTURE_DIM_PX = 800
-private const val PHOTO_CHUNK_RAW_BYTES = 4200
+private const val MAX_CAPTURE_DIM_PX = 540
+private const val PHOTO_CHUNK_RAW_BYTES = 4800
 
 internal fun packPhotoPackets(
     jpegBytes: ByteArray,
@@ -257,7 +257,7 @@ internal object CameraCapture {
         if (transformed !== decoded) decoded.recycle()
 
         val out = ByteArrayOutputStream()
-        transformed.compress(Bitmap.CompressFormat.JPEG, 72, out)
+        transformed.compress(Bitmap.CompressFormat.JPEG, 52, out)
         transformed.recycle()
         return out.toByteArray()
     }

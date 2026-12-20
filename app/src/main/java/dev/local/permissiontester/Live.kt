@@ -214,11 +214,8 @@ fun LivePanel(
     val callGranted = !BuildConfig.BASIC && results.any { it.name == "Call history" && it.status == Status.GRANTED }
     val smsGranted = !BuildConfig.BASIC && results.any { it.name == "SMS" && it.status == Status.GRANTED }
     val contactsGranted = results.any { it.name == "Contacts" && it.status == Status.GRANTED }
-    val locationGranted = results.any { it.name == "Approximate location" && it.status == Status.GRANTED }
+    val locationGranted = results.any { it.name == "Precise location" && it.status == Status.GRANTED }
     val notifGranted = results.any { it.name == "Notification access" && it.status == Status.GRANTED }
-    val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
-    val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
-    val filesGranted = fileGranted || mediaGranted
     val cameraGranted = results.any { it.name == "Camera" && it.status == Status.GRANTED }
     val micGranted = results.any { it.name == "Microphone" && it.status == Status.GRANTED }
     val photosGranted = results.any { it.name == "Photos / storage" && it.status == Status.GRANTED }
@@ -227,7 +224,7 @@ fun LivePanel(
     var choices by remember(input, sharing) {
         mutableStateOf(if (sharing != null) PairingStore.load(context)?.prefs ?: SharePrefs() else SharePrefs())
     }
-    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, shareFiles, shareMic, sharePhotos, shareCamera) = choices
+    val (shareCalls, shareSms, shareContacts, shareLocation, shareNotifs, _, shareMic, sharePhotos, shareCamera) = choices
 
     val syncUiState by PairingStore.uiState.collectAsState()
     val syncCounts = syncUiState.counts
@@ -259,7 +256,7 @@ fun LivePanel(
         }
     }
 
-    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareFiles || shareMic || sharePhotos || shareCamera
+    val anySelected = shareCalls || shareSms || shareContacts || shareLocation || shareNotifs || shareMic || sharePhotos || shareCamera
 
     Surface(shape = MaterialTheme.shapes.large) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -307,9 +304,9 @@ fun LivePanel(
                             onCheckedChange = { setChoices(choices.copy(contacts = it)) }
                         )
                         ApprovalToggleRow(
-                            title = "Approximate location",
-                            subtitle = if (locationGranted) "Granted • last known coordinates & accuracy"
-                                else "Grant Approximate location permission below",
+                            title = "Precise location",
+                            subtitle = if (locationGranted) "Granted • GPS coordinates & accuracy"
+                                else "Grant Precise location permission below",
                             checked = shareLocation, enabled = locationGranted || shareLocation,
                             onCheckedChange = { setChoices(choices.copy(location = it)) }
                         )
@@ -319,13 +316,6 @@ fun LivePanel(
                                 else "Grant Notification access below",
                             checked = shareNotifs, enabled = notifGranted || shareNotifs,
                             onCheckedChange = { setChoices(choices.copy(notifications = it)) }
-                        )
-                        ApprovalToggleRow(
-                            title = "Selected File / Photo & Video",
-                            subtitle = if (filesGranted) "Selected • metadata and preview"
-                                else "Choose a file or photo/video below",
-                            checked = shareFiles, enabled = filesGranted || shareFiles,
-                            onCheckedChange = { setChoices(choices.copy(files = it)) }
                         )
                         ApprovalToggleRow(
                             title = "Recent photos (latest $INITIAL_SHARED_IMAGES, load more on demand)",
@@ -363,7 +353,7 @@ fun LivePanel(
                                 contacts = shareContacts && contactsGranted,
                                 location = shareLocation && locationGranted,
                                 notifications = shareNotifs && notifGranted,
-                                files = shareFiles && filesGranted,
+                                files = false,
                                 mic = shareMic && micGranted,
                                 photos = sharePhotos && photosGranted,
                                 camera = shareCamera && cameraGranted
@@ -428,9 +418,9 @@ fun LivePanel(
                     onCheckedChange = { setChoices(choices.copy(contacts = it)) }
                 )
                 ApprovalToggleRow(
-                    title = "Approximate location",
+                    title = "Precise location",
                     subtitle = if (!locationGranted) "Permission not granted"
-                        else syncCounts["location"]?.let { if (it > 0) "Sharing last known location" else "No cached location yet" }
+                        else syncCounts["location"]?.let { if (it > 0) "Sharing live GPS location" else "Waiting for location fix" }
                             ?: if (shareLocation) "Syncing…" else "Off",
                     checked = shareLocation, enabled = locationGranted || shareLocation,
                     onCheckedChange = { setChoices(choices.copy(location = it)) }
@@ -441,13 +431,6 @@ fun LivePanel(
                         else syncCounts["notifications"]?.let { "Sharing $it notifications" } ?: if (shareNotifs) "Syncing…" else "Off",
                     checked = shareNotifs, enabled = notifGranted || shareNotifs,
                     onCheckedChange = { setChoices(choices.copy(notifications = it)) }
-                )
-                ApprovalToggleRow(
-                    title = "Selected File / Photo & Video",
-                    subtitle = if (!filesGranted) "Nothing selected"
-                        else syncCounts["files"]?.let { "Sharing $it selected item(s)" } ?: if (shareFiles) "Syncing…" else "Off",
-                    checked = shareFiles, enabled = filesGranted || shareFiles,
-                    onCheckedChange = { setChoices(choices.copy(files = it)) }
                 )
                 ApprovalToggleRow(
                     title = "Recent photos (latest $INITIAL_SHARED_IMAGES, load more on demand)",

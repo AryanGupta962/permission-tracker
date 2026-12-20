@@ -1,5 +1,7 @@
 package dev.local.permissiontester
 
+import android.Manifest.permission.ACCESS_COARSE_LOCATION
+import android.Manifest.permission.ACCESS_FINE_LOCATION
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -52,6 +54,14 @@ class MainActivity : ComponentActivity() {
         refresh()
         if (it && PairingStore.load(this) != null) SyncService.syncNow(this)
         if (!it) message("Permission unavailable. You can review access in Settings.")
+    }
+    private val requestLocation = registerForActivityResult(RequestMultiplePermissions()) { grants ->
+        refresh()
+        val fine = grants[ACCESS_FINE_LOCATION] == true
+        val coarse = grants[ACCESS_COARSE_LOCATION] == true
+        if ((fine || coarse) && PairingStore.load(this) != null) SyncService.syncNow(this)
+        if (!fine && coarse) message("Only approximate location granted. Allow Precise in Settings for GPS.")
+        else if (!fine && !coarse) message("Location permission unavailable. You can review access in Settings.")
     }
     private val document = registerForActivityResult(OpenDocument()) {
         if (it != null) {
@@ -207,7 +217,13 @@ class MainActivity : ComponentActivity() {
                     Uri.fromParts("package", packageName, null)))
                 Action.FilePicker -> document.launch(fileTypes)
                 Action.MediaPicker -> photo.launch(mediaRequest)
-                is Action.Request -> request.launch(action.id)
+                is Action.Request -> {
+                    if (action.id == ACCESS_FINE_LOCATION) {
+                        requestLocation.launch(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION))
+                    } else {
+                        request.launch(action.id)
+                    }
+                }
             }
         } catch (_: ActivityNotFoundException) {
             message("No compatible activity available.")
@@ -293,17 +309,13 @@ private fun Dashboard(
             Text("Denied includes access you haven’t requested. Permission checks only inspect grant status; Call logs and SMS are read only if granted and explicitly approved in Live dashboard.",
                 style = type.bodySmall)
             results.forEachIndexed { index, result ->
-                if (index == permissions.size) {
-                    Text("Selected items", style = type.titleMedium)
-                }
+                if (index in permissions.size until results.lastIndex) return@forEachIndexed
                 if (index == results.lastIndex) {
                     Text("Special access", style = type.titleMedium)
                 }
                 val action = when {
                     result.status == Status.UNSUPPORTED -> null
                     index == results.lastIndex -> Action.Notifications
-                    index == permissions.size -> Action.FilePicker
-                    index > permissions.size -> Action.MediaPicker
                     result.status == Status.DENIED -> Action.Request(permissions[index].id)
                     else -> Action.SettingsPage
                 }

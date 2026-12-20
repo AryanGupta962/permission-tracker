@@ -11,7 +11,7 @@ class PairingTest {
     @Test fun feedsRequireBothConsentAndCurrentPermission() {
         val checks = listOf(
             Result("Contacts", Status.GRANTED, ""),
-            Result("Approximate location", Status.DENIED, ""),
+            Result("Precise location", Status.DENIED, ""),
             Result("Photo or video", Status.GRANTED, ""),
             Result("SMS", Status.GRANTED, "")
         )

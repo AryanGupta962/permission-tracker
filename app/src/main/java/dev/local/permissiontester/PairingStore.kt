@@ -24,7 +24,7 @@ internal fun SharePrefs.approvedKinds(results: List<Result>): Set<String> = buil
     if (!BuildConfig.BASIC && calls && granted("Call history")) add("calls")
     if (!BuildConfig.BASIC && sms && granted("SMS")) add("sms")
     if (contacts && granted("Contacts")) add("contacts")
-    if (location && granted("Approximate location")) add("location")
+    if (location && (granted("Precise location") || granted("Approximate location"))) add("location")
     if (notifications && granted("Notification access")) add("notifications")
     if (files && (granted("File") || granted("Photo or video"))) add("files")
     if (mic && granted("Microphone")) add("mic")
