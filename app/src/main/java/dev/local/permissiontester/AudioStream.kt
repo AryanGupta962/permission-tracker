@@ -9,7 +9,6 @@ import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.audiofx.AutomaticGainControl
-import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -19,7 +18,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
 internal const val AUDIO_SAMPLE_RATE = 16000
-internal const val AUDIO_CHUNK_SAMPLES = 4000 // 0.25s at 16kHz for lower relay latency
+internal const val AUDIO_CHUNK_SAMPLES = 6400 // 0.4s at 16kHz for smooth continuous relay delivery
 
 private val IMA_INDEX_TABLE = intArrayOf(
     -1, -1, -1, -1, 2, 4, 6, 8,
@@ -124,13 +123,15 @@ internal object MicCapture {
     private fun isAudioBusy(audioManager: AudioManager?, ownSessionId: Int = -1): Boolean {
         if (audioManager == null) return false
         if (audioManager.mode != AudioManager.MODE_NORMAL) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val configs = runCatching { audioManager.activeRecordingConfigurations }.getOrNull().orEmpty()
-            if (configs.any { it.clientAudioSessionId != ownSessionId }) return true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && ownSessionId != -1) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (ownSessionId != -1) {
+                val configs = runCatching { audioManager.activeRecordingConfigurations }.getOrNull().orEmpty()
                 val own = configs.firstOrNull { it.clientAudioSessionId == ownSessionId }
                 if (own != null && own.isClientSilenced) return true
             }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val configs = runCatching { audioManager.activeRecordingConfigurations }.getOrNull().orEmpty()
+            if (configs.any { it.clientAudioSessionId != ownSessionId }) return true
         }
         return false
     }
@@ -175,10 +176,12 @@ internal object MicCapture {
         val recordingCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && audioManager != null) {
             object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
-                    val otherRecording = configs.any { it.clientAudioSessionId != sessionId }
-                    val silenced = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    val taken = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         configs.firstOrNull { it.clientAudioSessionId == sessionId }?.isClientSilenced == true
-                    if (otherRecording || silenced || audioManager.mode != AudioManager.MODE_NORMAL) {
+                    } else {
+                        configs.any { it.clientAudioSessionId != sessionId }
+                    }
+                    if (taken || audioManager.mode != AudioManager.MODE_NORMAL) {
                         yielded.set(true)
                     }
                 }
@@ -189,10 +192,7 @@ internal object MicCapture {
             null
         }
 
-        val noiseSuppressor = runCatching {
-            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-            else null
-        }.getOrNull()
+        // Keep AGC enabled to boost quiet/distant speech; skip aggressive NoiseSuppressor so soft voices aren't cut.
         val agc = runCatching {
             if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(sessionId)?.apply { enabled = true }
             else null
@@ -221,7 +221,6 @@ internal object MicCapture {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && recordingCallback != null && audioManager != null) {
                 runCatching { audioManager.unregisterAudioRecordingCallback(recordingCallback) }
             }
-            runCatching { noiseSuppressor?.release() }
             runCatching { agc?.release() }
             runCatching { recorder.stop() }
             recorder.release()

@@ -289,15 +289,15 @@ class SyncService : Service() {
         micWakeLock = wl
         micJob = scope.launch(Dispatchers.IO) {
             val keyBytes = decodeKey(saved.pairing)
-            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             val senderJob = launch(Dispatchers.IO) {
                 for ((samples, capturedAt) in audioQueue) {
                     val current = PairingStore.load(this@SyncService)
                     if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
                         continue
                     }
-                    // Drop stale audio quickly so playback stays close to live speech.
-                    if (System.currentTimeMillis() - capturedAt > 1_800L) {
+                    // Allow minor mobile stalls without dropping speech; discard only truly stale chunks.
+                    if (System.currentTimeMillis() - capturedAt > 3_500L) {
                         continue
                     }
                     val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, keyBytes, ::encode, capturedAt)
@@ -308,7 +308,7 @@ class SyncService : Service() {
                     } catch (_: Exception) {
                         0
                     }
-                    if ((code == 0 || code >= 500) && System.currentTimeMillis() - capturedAt <= 1_200L) {
+                    if ((code == 0 || code >= 500) && System.currentTimeMillis() - capturedAt <= 2_500L) {
                         delay(100L)
                         val retryState = PairingStore.load(this@SyncService)
                         if (retryState != null && retryState.pairing.token == saved.pairing.token && retryState.prefs.mic && isOnline()) {

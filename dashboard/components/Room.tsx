@@ -506,7 +506,7 @@ export default function RoomView({room,close}:Props){
         try{
           if(rtcMicPc.current&&rtcMicPc.current.connectionState==='connected')return
           const chunk=await decryptAudio(room.aes,packet)
-          if(disposed||!alive()||pc.current||chunk.time<=lastAudioTime.current||Math.abs(Date.now()-chunk.time)>10000)return
+          if(disposed||!alive()||pc.current||chunk.time<=lastAudioTime.current||Math.abs(Date.now()-chunk.time)>15000)return
           lastAudioTime.current=chunk.time
           let sumSq=0
           for(let i=0;i<chunk.samples.length;i++)sumSq+=chunk.samples[i]*chunk.samples[i]
@@ -531,12 +531,22 @@ export default function RoomView({room,close}:Props){
               hp=ctx.createBiquadFilter()
               hp.type='highpass'
               hp.frequency.value=100
-              hp.connect(ctx.destination)
+              const gain=ctx.createGain()
+              gain.gain.value=1.8
+              const comp=ctx.createDynamicsCompressor()
+              comp.threshold.value=-18
+              comp.knee.value=24
+              comp.ratio.value=6
+              comp.attack.value=0.005
+              comp.release.value=0.15
+              hp.connect(gain)
+              gain.connect(comp)
+              comp.connect(ctx.destination)
               audioFilter.current=hp
             }
             src.connect(hp)
-            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>0.9){
-              nextPlayAt.current=ctx.currentTime+0.15
+            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>2.0){
+              nextPlayAt.current=ctx.currentTime+0.45
             }
             const startAt=nextPlayAt.current
             src.start(startAt)

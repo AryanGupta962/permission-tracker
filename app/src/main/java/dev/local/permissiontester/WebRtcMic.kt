@@ -168,7 +168,7 @@ internal object WebRtcMic {
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "false"))
         }
         val source = pcf.createAudioSource(constraints)
         val track = pcf.createAudioTrack("live-mic-audio", source).apply { setEnabled(true) }
