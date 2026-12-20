@@ -133,33 +133,43 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
 }
 
 internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
-    postPacket(pair, packet.iv, packet.data, "audio", timeoutMs = 5000)
+    postPacket(pair, packet.iv, packet.data, "audio", timeoutMs = 3000)
 
 internal fun sendPhotoErrorPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "photo")
 
 internal suspend fun sendPhotoPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
     var lastCode = 204
-    for ((index, packet) in packets.withIndex()) {
-        lastCode = withContext(Dispatchers.IO) {
-            if (!stillApproved()) return@withContext 0
-            postPacket(pair, packet.iv, packet.data, "photo")
+    for (batch in packets.chunked(3)) {
+        if (!stillApproved()) return 0
+        val codes = coroutineScope {
+            batch.map { packet ->
+                async(Dispatchers.IO) {
+                    if (!stillApproved()) 0 else postPacket(pair, packet.iv, packet.data, "photo")
+                }
+            }.awaitAll()
         }
-        if (lastCode != 204) return lastCode
-        if (index < packets.lastIndex) delay(40)
+        val failed = codes.firstOrNull { it != 204 }
+        if (failed != null) return failed
+        lastCode = codes.lastOrNull() ?: lastCode
     }
     return lastCode
 }
 
 internal suspend fun sendRecordPackets(pair: Pairing, packets: List<EncryptedPacket>, stillApproved: () -> Boolean): Int {
     var lastCode = 204
-    for ((index, packet) in packets.withIndex()) {
-        lastCode = withContext(Dispatchers.IO) {
-            if (!stillApproved()) return@withContext 0
-            postPacket(pair, packet.iv, packet.data, "records")
+    for (batch in packets.chunked(3)) {
+        if (!stillApproved()) return 0
+        val codes = coroutineScope {
+            batch.map { packet ->
+                async(Dispatchers.IO) {
+                    if (!stillApproved()) 0 else postPacket(pair, packet.iv, packet.data, "records")
+                }
+            }.awaitAll()
         }
-        if (lastCode != 204) return lastCode
-        if (index < packets.lastIndex) delay(20)
+        val failed = codes.firstOrNull { it != 204 }
+        if (failed != null) return failed
+        lastCode = codes.lastOrNull() ?: lastCode
     }
     return lastCode
 }

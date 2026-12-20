@@ -383,6 +383,7 @@ export default function RoomView({room,close}:Props){
           }
           if(disposed||!alive()||pc.current||Math.abs(Date.now()-chunk.time)>60000)return
           const kind=chunk.kind as RecordKind
+          if(kind==='files')return
           if(chunk.time<=lastClearTime.current[kind])return
           if(chunk.cleared){
             revokeFeed(kind,chunk.time)
@@ -497,7 +498,7 @@ export default function RoomView({room,close}:Props){
       if(!owner)channel.bind('audio',async (packet:Packet)=>{
         try{
           const chunk=await decryptAudio(room.aes,packet)
-          if(disposed||!alive()||pc.current||chunk.time<=lastAudioTime.current||Math.abs(Date.now()-chunk.time)>30000)return
+          if(disposed||!alive()||pc.current||chunk.time<=lastAudioTime.current||Math.abs(Date.now()-chunk.time)>10000)return
           lastAudioTime.current=chunk.time
           let sumSq=0
           for(let i=0;i<chunk.samples.length;i++)sumSq+=chunk.samples[i]*chunk.samples[i]
@@ -526,8 +527,8 @@ export default function RoomView({room,close}:Props){
               audioFilter.current=hp
             }
             src.connect(hp)
-            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>2.2){
-              nextPlayAt.current=ctx.currentTime+0.35
+            if(nextPlayAt.current<ctx.currentTime+0.02||nextPlayAt.current-ctx.currentTime>0.9){
+              nextPlayAt.current=ctx.currentTime+0.15
             }
             const startAt=nextPlayAt.current
             src.start(startAt)

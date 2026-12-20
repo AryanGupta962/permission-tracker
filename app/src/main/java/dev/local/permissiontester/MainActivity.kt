@@ -37,8 +37,6 @@ private sealed class Action(val label: String) {
     object Calls : Action("Open call history")
     object Notifications : Action("Review")
     object SettingsPage : Action("Settings")
-    object FilePicker : Action("Choose")
-    object MediaPicker : Action("Choose")
     class Request(val id: String) : Action("Request")
 }
 
@@ -62,24 +60,6 @@ class MainActivity : ComponentActivity() {
         if ((fine || coarse) && PairingStore.load(this) != null) SyncService.syncNow(this)
         if (!fine && coarse) message("Only approximate location granted. Allow Precise in Settings for GPS.")
         else if (!fine && !coarse) message("Location permission unavailable. You can review access in Settings.")
-    }
-    private val document = registerForActivityResult(OpenDocument()) {
-        if (it != null) {
-            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            file = it
-            PairingStore.updateMedia(this, file?.toString(), media?.toString())
-            if (PairingStore.load(this) != null) SyncService.syncNow(this)
-        }
-        refresh()
-    }
-    private val photo = registerForActivityResult(PickVisualMedia()) {
-        if (it != null) {
-            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            media = it
-            PairingStore.updateMedia(this, file?.toString(), media?.toString())
-            if (PairingStore.load(this) != null) SyncService.syncNow(this)
-        }
-        refresh()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -215,8 +195,6 @@ class MainActivity : ComponentActivity() {
                 Action.Notifications -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 Action.SettingsPage -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.fromParts("package", packageName, null)))
-                Action.FilePicker -> document.launch(fileTypes)
-                Action.MediaPicker -> photo.launch(mediaRequest)
                 is Action.Request -> {
                     if (action.id == ACCESS_FINE_LOCATION) {
                         requestLocation.launch(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION))

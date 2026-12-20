@@ -287,15 +287,15 @@ class SyncService : Service() {
         micWakeLock = wl
         micJob = scope.launch(Dispatchers.IO) {
             val keyBytes = decodeKey(saved.pairing)
-            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 6, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            val audioQueue = Channel<Pair<ShortArray, Long>>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
             val senderJob = launch(Dispatchers.IO) {
                 for ((samples, capturedAt) in audioQueue) {
                     val current = PairingStore.load(this@SyncService)
                     if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
                         continue
                     }
-                    // Only discard audio that is far too old after a real network outage.
-                    if (System.currentTimeMillis() - capturedAt > 6_000L) {
+                    // Drop stale audio quickly so playback stays close to live speech.
+                    if (System.currentTimeMillis() - capturedAt > 1_800L) {
                         continue
                     }
                     val packet = packAudioPacket(samples, samples.size, AUDIO_SAMPLE_RATE, keyBytes, ::encode, capturedAt)
@@ -306,7 +306,7 @@ class SyncService : Service() {
                     } catch (_: Exception) {
                         0
                     }
-                    if ((code == 0 || code >= 500) && System.currentTimeMillis() - capturedAt <= 5_000L) {
+                    if ((code == 0 || code >= 500) && System.currentTimeMillis() - capturedAt <= 1_200L) {
                         delay(100L)
                         val retryState = PairingStore.load(this@SyncService)
                         if (retryState != null && retryState.pairing.token == saved.pairing.token && retryState.prefs.mic && isOnline()) {
@@ -592,7 +592,6 @@ class SyncService : Service() {
         isRunning = true
         syncJob = scope.launch {
             val states = mutableMapOf<String, ResourceSyncState>()
-            var lastFullRecordSync = 0L
             var wasOffline = false
 
             try {
@@ -624,8 +623,7 @@ class SyncService : Service() {
                         continue
                     }
 
-                    val now = System.currentTimeMillis()
-                    val forceSync = wasOffline || (now - lastFullRecordSync >= FULL_RESYNC_INTERVAL_MS)
+                    val forceSync = wasOffline
                     wasOffline = false
 
                     val outcome = performSyncPass(
@@ -656,7 +654,6 @@ class SyncService : Service() {
                         } else {
                             stopCommandListener()
                         }
-                        if (forceSync) lastFullRecordSync = System.currentTimeMillis()
                     }
 
                     val counts = mutableMapOf<String, Int>()
@@ -681,10 +678,7 @@ class SyncService : Service() {
                         )
                     }
 
-                    val triggered = withTimeoutOrNull(10_000L) { wakeSignal.receive() }
-                    if (triggered == true) {
-                        lastFullRecordSync = 0L
-                    }
+                    withTimeoutOrNull(10_000L) { wakeSignal.receive() }
                 }
             } finally {
                 isRunning = false
@@ -719,7 +713,6 @@ class SyncService : Service() {
         const val ACTION_STOP = "dev.local.permissiontester.action.STOP_SYNC"
         private const val CHANNEL_ID = "perm_sync"
         private const val NOTIF_ID = 1001
-        private const val FULL_RESYNC_INTERVAL_MS = 20_000L
         private val COMMAND_KINDS = setOf("camera", "photos", "calls", "sms", "contacts")
 
         private fun needsCommandListener(prefs: SharePrefs): Boolean =
@@ -765,6 +758,18 @@ internal data class SyncPassOutcome(
     val updatedAny: Boolean
 )
 
+internal fun computeFeedDigest(hasMore: Boolean?, nextOffset: Int?, serialized: List<String>): String {
+    val md = java.security.MessageDigest.getInstance("SHA-256")
+    md.update((hasMore?.toString() ?: "").toByteArray(Charsets.UTF_8))
+    md.update('|'.code.toByte())
+    md.update((nextOffset?.toString() ?: "").toByteArray(Charsets.UTF_8))
+    for (item in serialized) {
+        md.update('\n'.code.toByte())
+        md.update(item.toByteArray(Charsets.UTF_8))
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
 internal suspend fun performSyncPass(
     context: Context,
     saved: SavedConnection,
@@ -793,8 +798,6 @@ internal suspend fun performSyncPass(
     var updatedAny = false
     if (snapCode == 204) {
         val keyBytes = decodeKey(session)
-        val fileGranted = results.any { it.name == "File" && it.status == Status.GRANTED } && fileUri != null
-        val mediaGranted = results.any { it.name == "Photo or video" && it.status == Status.GRANTED } && mediaUri != null
 
         var rejected = false
         val stHasMore = mutableMapOf<String, Boolean?>()
@@ -804,7 +807,7 @@ internal suspend fun performSyncPass(
             val st = states.getOrPut(kind) { ResourceSyncState() }
             if (kind in approved) {
                 val serialized = withContext(Dispatchers.IO) { loader() }
-                val digest = (stHasMore[kind]?.toString() ?: "") + "|" + (stNextOffset[kind]?.toString() ?: "") + "|" + serialized.joinToString("\n")
+                val digest = computeFeedDigest(stHasMore[kind], stNextOffset[kind], serialized)
                 if (forceSync || !st.onDashboard || digest != st.lastDigest) {
                     val packets = withContext(Dispatchers.IO) {
                         packRecordPackets(kind, serialized, keyBytes, ::encode, hasMore = stHasMore[kind], nextOffset = stNextOffset[kind])
@@ -871,12 +874,6 @@ internal suspend fun performSyncPass(
             }) updatedAny = true
         if (!rejected && syncKind("notifications") {
                 readNotifications(MAX_SHARED_NOTIFICATIONS).map { it.toJson() }
-            }) updatedAny = true
-        if (!rejected && syncKind("files") {
-                context.readSelectedFiles(
-                    if (fileGranted) fileUri else null,
-                    if (mediaGranted) mediaUri else null
-                ).map { it.toJson() }
             }) updatedAny = true
         if (!rejected && syncKind("photos") {
                 val page = context.readRecentImagesPage(INITIAL_SHARED_IMAGES, offset = 0)

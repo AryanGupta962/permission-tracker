@@ -38,8 +38,6 @@ fun Context.check(item: Permission): Result {
             checkSelfPermission(READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
     val approxOnly = item.id == ACCESS_FINE_LOCATION && !granted &&
         checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    val approxOnly = item.id == ACCESS_FINE_LOCATION && !granted &&
-        checkSelfPermission(ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     val blocked = if (granted || !supported) null else try {
         packageManager.isPermissionRevokedByPolicy(item.id, packageName)
     } catch (_: SecurityException) { null }

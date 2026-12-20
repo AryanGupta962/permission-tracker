@@ -152,4 +152,15 @@ class RecordsTest {
         assertTrue(json.contains("\"facing\":\"back\""))
         assertTrue(json.contains("\"error\":\"Camera disabled\""))
     }
+
+    @Test fun computeFeedDigestTracksChangesWithoutFullConcat() {
+        val d1 = computeFeedDigest(true, 10, listOf("{\"a\":1}", "{\"b\":2}"))
+        val d2 = computeFeedDigest(true, 10, listOf("{\"a\":1}", "{\"b\":2}"))
+        val d3 = computeFeedDigest(false, 10, listOf("{\"a\":1}", "{\"b\":2}"))
+        val d4 = computeFeedDigest(true, 10, listOf("{\"a\":1}", "{\"b\":3}"))
+        assertEquals(64, d1.length)
+        assertEquals(d1, d2)
+        assertNotEquals(d1, d3)
+        assertNotEquals(d1, d4)
+    }
 }
