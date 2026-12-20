@@ -253,10 +253,11 @@ private fun Dashboard(
                         Spacer(Modifier.width(12.dp))
                         Text(device, color = Color.White, style = type.titleMedium)
                     }
-                    Text("${results.count { it.status == Status.GRANTED }} of ${results.size} granted",
+                    val visibleResults = results.filterIndexed { i, _ -> i !in permissions.size until results.lastIndex }
+                    Text("${visibleResults.count { it.status == Status.GRANTED }} of ${visibleResults.size} granted",
                         color = Color(0xFF9DEAD7), style = type.titleLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        results.forEach {
+                        visibleResults.forEach {
                             Spacer(Modifier.weight(1f).height(5.dp).background(
                                 if (it.status == Status.GRANTED) Color(0xFF86EBD1) else Color(0xFF416365),
                                 RoundedCornerShape(4.dp)))

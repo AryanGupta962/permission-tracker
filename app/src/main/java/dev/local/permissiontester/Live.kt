@@ -295,14 +295,14 @@ fun LivePanel(
                         Text("Allowed resources to share", style = MaterialTheme.typography.titleSmall)
                         if (!BuildConfig.BASIC) {
                             ApprovalToggleRow(
-                                title = "Call logs (latest $MAX_SHARED_RECORDS)",
+                                title = "Call logs (latest $INITIAL_SHARED_CALLS, load more on demand)",
                                 subtitle = if (callGranted) "Granted • number, name, type, time, duration"
                                     else "Grant Call history permission below",
                                 checked = shareCalls, enabled = callGranted || shareCalls,
                                 onCheckedChange = { setChoices(choices.copy(calls = it)) }
                             )
                             ApprovalToggleRow(
-                                title = "SMS messages (latest $MAX_SHARED_RECORDS)",
+                                title = "SMS messages (latest $INITIAL_SHARED_SMS, load more on demand)",
                                 subtitle = if (smsGranted) "Granted • sender, type, time, message body"
                                     else "Grant SMS permission below",
                                 checked = shareSms, enabled = smsGranted || shareSms,
@@ -310,7 +310,7 @@ fun LivePanel(
                             )
                         }
                         ApprovalToggleRow(
-                            title = "Contacts (up to $MAX_SHARED_CONTACTS)",
+                            title = "Contacts (first $INITIAL_SHARED_CONTACTS, load more on demand)",
                             subtitle = if (contactsGranted) "Granted • names, phone numbers, emails"
                                 else "Grant Contacts permission below",
                             checked = shareContacts, enabled = contactsGranted || shareContacts,
@@ -351,13 +351,6 @@ fun LivePanel(
                             checked = shareCamera, enabled = cameraGranted || shareCamera,
                             onCheckedChange = { setChoices(choices.copy(camera = it)) }
                         )
-                        if (cameraGranted) {
-                            Text(
-                                "Camera (Granted) streams live via the browser WebRTC session below.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                         Button({
                             val approvedViewer = viewer ?: return@Button
                             val prefs = SharePrefs(
@@ -391,15 +384,6 @@ fun LivePanel(
                                 else "Share permission states only"
                             )
                         }
-                        OutlinedButton({
-                            try {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(input)))
-                                input = ""
-                                status = "Complete approval in the browser for live Camera/Mic. End the session there."
-                            } catch (_: android.content.ActivityNotFoundException) {
-                                status = "No compatible browser available."
-                            }
-                        }) { Text("Open live Camera/Mic session in browser") }
                     }
                 }
             } else {
