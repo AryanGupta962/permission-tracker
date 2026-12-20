@@ -64,10 +64,31 @@ export async function viewer(idToken){
   }catch{return null}
 }
 
-export function connection(uid,expiry){
-  const {PUSHER_KEY:key,PUSHER_CLUSTER:cluster,TURN_SECRET,TURN_URLS}=process.env
+async function cloudflareIceServers(tokenId,apiToken,ttlSeconds){
+  try{
+    const response=await fetch(
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(tokenId)}/credentials/generate-ice-servers`,
+      {
+        method:'POST',
+        headers:{Authorization:'Bearer '+apiToken,'Content-Type':'application/json'},
+        body:JSON.stringify({ttl:Math.max(300,Math.min(86400,ttlSeconds))}),
+        signal:AbortSignal.timeout(4000)
+      }
+    )
+    if(!response.ok)return []
+    const data=await response.json()
+    return Array.isArray(data.iceServers)?data.iceServers:(data.iceServers?[data.iceServers]:[])
+  }catch{return []}
+}
+
+export async function connection(uid,expiry){
+  const {PUSHER_KEY:key,PUSHER_CLUSTER:cluster,TURN_SECRET,TURN_URLS,CF_TURN_TOKEN_ID,CF_TURN_API_TOKEN}=process.env
   const iceServers=[{urls:'stun:stun.l.google.com:19302'}]
-  if(TURN_SECRET && TURN_URLS){
+  const ttlSeconds=Math.max(300,Math.min(86400,Math.floor((expiry-Date.now())/1000)))
+  if(CF_TURN_TOKEN_ID && CF_TURN_API_TOKEN){
+    const cfServers=await cloudflareIceServers(CF_TURN_TOKEN_ID,CF_TURN_API_TOKEN,ttlSeconds)
+    if(cfServers.length)iceServers.push(...cfServers)
+  }else if(TURN_SECRET && TURN_URLS){
     const turnExpiry=Math.min(expiry,Date.now()+86400000)
     const username=Math.ceil(turnExpiry/1000)+':'+randomBytes(6).toString('hex')
     iceServers.push({urls:TURN_URLS.split(','),username,
