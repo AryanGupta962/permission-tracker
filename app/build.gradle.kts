@@ -14,6 +14,9 @@ android {
         versionCode = 6
         versionName = "1.5"
         buildConfigField("boolean", "BASIC", "false")
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
     // Extract native libraries at install time instead of mapping them from the APK.
     packaging { jniLibs.useLegacyPackaging = true }
