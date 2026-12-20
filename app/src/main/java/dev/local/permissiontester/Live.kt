@@ -47,7 +47,7 @@ internal fun encode(data: ByteArray) =
 
 internal fun decodeKey(pair: Pairing): ByteArray = Base64.decode(pair.key, Base64.URL_SAFE)
 
-private fun fetchSessionInfo(pair: Pairing): JSONObject {
+internal fun fetchSessionInfo(pair: Pairing): JSONObject {
     val conn = URL("https://${pair.host}/api/session").openConnection() as HttpsURLConnection
     return try {
         conn.instanceFollowRedirects = false
@@ -134,6 +134,9 @@ internal fun sendSnapshot(pair: Pairing, results: List<Result>, approved: Set<St
 
 internal fun sendAudioPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "audio", timeoutMs = 3000)
+
+internal fun sendSignalPacket(pair: Pairing, event: String, packet: EncryptedPacket): Int =
+    postPacket(pair, packet.iv, packet.data, event, timeoutMs = 6000)
 
 internal fun sendPhotoErrorPacket(pair: Pairing, packet: EncryptedPacket): Int =
     postPacket(pair, packet.iv, packet.data, "photo")

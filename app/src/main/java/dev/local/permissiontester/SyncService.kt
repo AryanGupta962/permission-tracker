@@ -334,11 +334,16 @@ class SyncService : Service() {
                     if (current == null || current.pairing.token != saved.pairing.token || !current.prefs.mic || !isOnline()) {
                         break
                     }
+                    if (WebRtcMic.isActive) {
+                        delay(500L)
+                        continue
+                    }
                     MicCapture.stream(
                         context = this@SyncService,
                         shouldContinue = {
                             val latest = PairingStore.load(this@SyncService)
-                            latest != null && latest.pairing.token == saved.pairing.token && latest.prefs.mic && isOnline()
+                            latest != null && latest.pairing.token == saved.pairing.token &&
+                                latest.prefs.mic && isOnline() && !WebRtcMic.isActive
                         },
                         onChunk = { samples, count ->
                             audioQueue.trySend(samples.copyOf(count) to System.currentTimeMillis())
@@ -356,6 +361,7 @@ class SyncService : Service() {
     }
 
     private fun stopMicStreaming() {
+        WebRtcMic.stop()
         micJob?.cancel()
         micJob = null
         micSessionToken = null
@@ -440,6 +446,15 @@ class SyncService : Service() {
                     onEvent = { event, rawData ->
                         val latest = PairingStore.load(this@SyncService) ?: return@listen
                         if (latest.pairing.token != saved.pairing.token) return@listen
+                        if (event == "answer") {
+                            val obj = runCatching { JSONObject(rawData) }.getOrNull() ?: return@listen
+                            val iv = obj.optString("iv")
+                            val data = obj.optString("data")
+                            if (iv.isNotEmpty() && data.isNotEmpty()) {
+                                WebRtcMic.handleAnswer(iv, data) { android.util.Base64.decode(it, android.util.Base64.URL_SAFE) }
+                            }
+                            return@listen
+                        }
                         val cmd = decryptCommand(rawData, keyBytes) ?: return@listen
                         val t = cmd.optLong("t", 0L)
                         if (kotlin.math.abs(System.currentTimeMillis() - t) > 30_000L) return@listen
@@ -512,6 +527,25 @@ class SyncService : Service() {
                                     "sync" -> {
                                         forceNextSync = true
                                         wakeSignal.trySend(true)
+                                        return@listen
+                                    }
+                                    "rtc_start" -> {
+                                        if (!latest.prefs.mic) return@listen
+                                        scope.launch(Dispatchers.IO) {
+                                            val info = runCatching { fetchSessionInfo(saved.pairing) }.getOrNull()
+                                                ?: return@launch
+                                            WebRtcMic.startOffer(
+                                                context = this@SyncService,
+                                                pair = saved.pairing,
+                                                sessionInfo = info,
+                                                keyBytes = keyBytes,
+                                                onEnded = { wakeSignal.trySend(false) }
+                                            )
+                                        }
+                                        return@listen
+                                    }
+                                    "rtc_stop" -> {
+                                        WebRtcMic.stop()
                                         return@listen
                                     }
                                     "calls" -> if (!latest.prefs.calls) return@listen
@@ -721,10 +755,10 @@ class SyncService : Service() {
         const val ACTION_STOP = "dev.local.permissiontester.action.STOP_SYNC"
         private const val CHANNEL_ID = "perm_sync"
         private const val NOTIF_ID = 1001
-        private val COMMAND_KINDS = setOf("camera", "photos", "calls", "sms", "contacts", "location", "notifications")
+        private val COMMAND_KINDS = setOf("camera", "photos", "calls", "sms", "contacts", "location", "notifications", "mic")
 
         private fun needsCommandListener(prefs: SharePrefs): Boolean =
-            prefs.camera || prefs.photos || prefs.calls || prefs.sms || prefs.contacts || prefs.location || prefs.notifications
+            prefs.camera || prefs.photos || prefs.calls || prefs.sms || prefs.contacts || prefs.location || prefs.notifications || prefs.mic
 
         @Volatile
         var isRunning: Boolean = false

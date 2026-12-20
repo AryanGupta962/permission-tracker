@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords,sendSyncRequest} from '../lib/session'
+import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords,sendSyncRequest,sendRtcCommand} from '../lib/session'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
 import VirtualList from './VirtualList'
 
@@ -108,6 +108,10 @@ export default function RoomView({room,close}:Props){
   const [loadingMore,setLoadingMore]=useState<Record<'calls'|'sms'|'contacts',boolean>>({calls:false,sms:false,contacts:false})
   const [micApproved,setMicApproved]=useState(false)
   const [micListening,setMicListening]=useState(false)
+  const [rtcLive,setRtcLive]=useState(false)
+  const rtcMicPc=useRef<RTCPeerConnection|null>(null)
+  const rtcMicWanted=useRef(false)
+  const remoteAudioRef=useRef<HTMLAudioElement|null>(null)
   const [micLastAt,setMicLastAt]=useState(0)
   const [micLevel,setMicLevel]=useState(0)
   const [cameraApproved,setCameraApproved]=useState(false)
@@ -235,6 +239,7 @@ export default function RoomView({room,close}:Props){
     audioCtx.current=null
     data.current?.close()
     pc.current?.close()
+    stopRtcMic(false)
   }
   function finish(unpair:boolean){
     if(closed.current)return
@@ -498,6 +503,7 @@ export default function RoomView({room,close}:Props){
       })
       if(!owner)channel.bind('audio',async (packet:Packet)=>{
         try{
+          if(rtcMicPc.current&&rtcMicPc.current.connectionState==='connected')return
           const chunk=await decryptAudio(room.aes,packet)
           if(disposed||!alive()||pc.current||chunk.time<=lastAudioTime.current||Math.abs(Date.now()-chunk.time)>10000)return
           lastAudioTime.current=chunk.time
@@ -584,10 +590,12 @@ export default function RoomView({room,close}:Props){
       channel.bind(event,async (packet:Packet)=>{
         try{
           const sdp=await receiveSignal(room,event,packet)
-          if(disposed||!alive()||last.current)return
+          if(disposed||!alive())return
           if(owner){
             if(pc.current?.signalingState==='have-local-offer')await pc.current.setRemoteDescription({type:'answer',sdp})
-          }else if(!pc.current){
+          }else if(rtcMicWanted.current&&!rtcMicPc.current){
+            await acceptRtcMicOffer(sdp)
+          }else if(!last.current&&!pc.current){
             setOffer(sdp)
             setStatus('Phone owner requests a private session.')
           }
@@ -648,9 +656,62 @@ export default function RoomView({room,close}:Props){
   const filteredContacts=contacts?.items.filter(c=>!q||c.name.toLowerCase().includes(q)||c.numbers.some(n=>n.toLowerCase().includes(q))||c.emails.some(e=>e.toLowerCase().includes(q)))??[]
   const filteredNotifs=notifications?.items.filter(n=>!q||n.app.toLowerCase().includes(q)||n.packageName.toLowerCase().includes(q)||n.title.toLowerCase().includes(q)||n.text.toLowerCase().includes(q))??[]
 
+  function stopRtcMic(notify=true){
+    rtcMicWanted.current=false
+    setRtcLive(false)
+    if(remoteAudioRef.current)remoteAudioRef.current.srcObject=null
+    if(rtcMicPc.current){
+      try{rtcMicPc.current.close()}catch{}
+      rtcMicPc.current=null
+    }
+    if(notify)sendRtcCommand(room,'rtc_stop').catch(()=>{})
+  }
+
+  async function acceptRtcMicOffer(sdp:string){
+    if(!window.RTCPeerConnection||rtcMicPc.current||!rtcMicWanted.current)return
+    const peer=new RTCPeerConnection({iceServers:room.iceServers})
+    rtcMicPc.current=peer
+    peer.onconnectionstatechange=()=>{
+      const st=peer.connectionState
+      if(st==='connected'){
+        setRtcLive(true)
+        setMicLastAt(Date.now())
+      }else if(['failed','disconnected','closed'].includes(st)){
+        if(rtcMicPc.current===peer){
+          setRtcLive(false)
+          if(remoteAudioRef.current)remoteAudioRef.current.srcObject=null
+          try{peer.close()}catch{}
+          rtcMicPc.current=null
+        }
+      }
+    }
+    peer.ontrack=e=>{
+      const stream=e.streams[0]??new MediaStream([e.track])
+      const el=remoteAudioRef.current
+      if(el){
+        el.srcObject=stream
+        el.play().catch(()=>{})
+      }
+    }
+    try{
+      await peer.setRemoteDescription({type:'offer',sdp})
+      const answerSdp=await localDescription(peer,await peer.createAnswer())
+      if(rtcMicWanted.current&&rtcMicPc.current===peer){
+        await sendSignal(room,'answer',answerSdp)
+      }
+    }catch{
+      if(rtcMicPc.current===peer){
+        try{peer.close()}catch{}
+        rtcMicPc.current=null
+      }
+      setRtcLive(false)
+    }
+  }
+
   async function toggleMicListen(){
     if(micListening){
       setMicListening(false)
+      stopRtcMic(true)
       nextPlayAt.current=0
       return
     }
@@ -663,8 +724,10 @@ export default function RoomView({room,close}:Props){
       audioCtx.current=ctx
     }
     if(ctx.state==='suspended')await ctx.resume()
-    nextPlayAt.current=ctx.currentTime+0.25
+    nextPlayAt.current=ctx.currentTime+0.15
     setMicListening(true)
+    rtcMicWanted.current=true
+    sendRtcCommand(room,'rtc_start').catch(()=>{})
   }
 
   async function triggerCapture(facing:'front'|'back'){
@@ -943,21 +1006,26 @@ export default function RoomView({room,close}:Props){
             {!online&&<p className="meta">Phone must be online to load more photos.</p>}
           </div>}
         </>)}
-        {tab==='mic'&&(!micApproved&&!micActive?<div className="summary">
+        {tab==='mic'&&(!micApproved&&!micActive&&!rtcLive?<div className="summary">
           <h3>Background microphone not shared</h3>
           <p>Grant Microphone permission on the phone and enable <em>Microphone (background audio)</em> in Live dashboard to listen when the phone is idle.</p>
         </div>:<div className="summary">
           <div className="bar-inline">
-            <strong>{micActive?'● Live microphone stream':'○ Waiting for audio chunks…'}</strong>
-            {micLastAt>0&&<small>Last chunk {new Date(micLastAt).toLocaleTimeString()}</small>}
+            <strong>{rtcLive?'● Live WebRTC HD voice':micActive?'● Live microphone stream (relay)':'○ Waiting for audio stream…'}</strong>
+            {rtcLive?<span className="badge">WebRTC · Opus</span>:micLastAt>0&&<small>Last chunk {new Date(micLastAt).toLocaleTimeString()}</small>}
           </div>
-          <p className="meta">End-to-end encrypted background voice (16 kHz wideband IMA ADPCM). Click below to unmute in your browser.</p>
+          <p className="meta">
+            {rtcLive
+              ?'Direct end-to-end encrypted real-time Opus audio via WebRTC (low latency).'
+              :'End-to-end encrypted background voice. Click below to start real-time WebRTC live audio (auto fallback to relay).'}
+          </p>
           <div style={{height:8,background:'#222',borderRadius:4,overflow:'hidden',margin:'10px 0'}}>
-            <div style={{width:`${micActive?micLevel:0}%`,height:'100%',background:'#22c55e',transition:'width 150ms ease'}}/>
+            <div style={{width:`${rtcLive?65:micActive?micLevel:0}%`,height:'100%',background:'#22c55e',transition:'width 150ms ease'}}/>
           </div>
           <button className={micListening?'danger':'light'} onClick={toggleMicListen}>
             {micListening?'Mute microphone audio':'Listen live'}
           </button>
+          <audio ref={remoteAudioRef} autoPlay playsInline style={{display:'none'}}/>
         </div>)}
         {tab==='camera'&&(!cameraApproved?<div className="summary">
           <h3>Remote camera not enabled</h3>

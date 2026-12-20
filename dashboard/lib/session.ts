@@ -116,6 +116,12 @@ export async function sendSyncRequest(room:Room){
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
   await api('report',room.token,{event:'more',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
 }
+export async function sendRtcCommand(room:Room,kind:'rtc_start'|'rtc_stop'){
+  const iv=crypto.getRandomValues(new Uint8Array(12))
+  const payload=new TextEncoder().encode(JSON.stringify({cmd:'more',kind,offset:0,limit:0,t:Date.now()}))
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
+  await api('report',room.token,{event:'more',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
+}
 
 export async function localDescription(pc:RTCPeerConnection,description:RTCSessionDescriptionInit){
   await pc.setLocalDescription(description)
