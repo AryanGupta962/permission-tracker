@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords} from '../lib/session'
+import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords,sendSyncRequest} from '../lib/session'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
 import VirtualList from './VirtualList'
 
@@ -348,6 +348,7 @@ export default function RoomView({room,close}:Props){
         setReady(true)
         setStatus(owner?'Check the viewer ID before joining.':
           permanent?'Waiting for phone to come online…':'Waiting for approval on the phone.')
+        if(!owner)sendSyncRequest(room).catch(()=>{})
       })
       channel.bind('stop',async (packet:Packet)=>{
         try{

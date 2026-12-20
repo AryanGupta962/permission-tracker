@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -130,32 +131,58 @@ internal object CameraCapture {
 
         return try {
             withTimeoutOrNull(12_000L) {
-                val opened = CompletableDeferred<Pair<CameraDevice?, String?>>()
-                manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                    override fun onOpened(camera: CameraDevice) {
-                        opened.complete(camera to null)
-                    }
+                var openedDevice: CameraDevice? = null
+                var openError: String? = null
+                for (attempt in 0 until 3) {
+                    val opened = CompletableDeferred<Pair<CameraDevice?, String?>>()
+                    try {
+                        manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                            override fun onOpened(camera: CameraDevice) {
+                                opened.complete(camera to null)
+                            }
 
-                    override fun onDisconnected(camera: CameraDevice) {
-                        camera.close()
-                        opened.complete(null to "Camera disconnected.")
-                    }
+                            override fun onDisconnected(camera: CameraDevice) {
+                                camera.close()
+                                opened.complete(null to "Camera disconnected.")
+                            }
 
-                    override fun onError(camera: CameraDevice, error: Int) {
-                        camera.close()
-                        val msg = when (error) {
-                            ERROR_CAMERA_IN_USE -> "Camera is in use by another app."
-                            ERROR_MAX_CAMERAS_IN_USE -> "Maximum cameras in use."
-                            ERROR_CAMERA_DISABLED -> "Camera disabled by device policy or background restriction."
-                            else -> "Camera error ($error)."
+                            override fun onError(camera: CameraDevice, error: Int) {
+                                camera.close()
+                                val msg = when (error) {
+                                    ERROR_CAMERA_IN_USE -> "Camera is currently in use by another app."
+                                    ERROR_MAX_CAMERAS_IN_USE -> "Maximum cameras in use."
+                                    ERROR_CAMERA_DISABLED -> "Camera disabled by device policy or background restriction."
+                                    else -> "Camera error ($error)."
+                                }
+                                opened.complete(null to msg)
+                            }
+                        }, handler)
+                        val result = opened.await()
+                        openedDevice = result.first
+                        openError = result.second
+                        if (openedDevice != null) break
+                    } catch (e: CameraAccessException) {
+                        if (e.reason == CameraAccessException.CAMERA_IN_USE ||
+                            e.reason == CameraAccessException.MAX_CAMERAS_IN_USE
+                        ) {
+                            if (attempt == 2) throw e
+                            delay(if (attempt == 0) 600L else 1000L)
+                            continue
                         }
-                        opened.complete(null to msg)
+                        throw e
                     }
-                }, handler)
-
-                val (openedDevice, openError) = opened.await()
+                    if (attempt < 2 && openError?.contains("in use", ignoreCase = true) == true) {
+                        delay(if (attempt == 0) 600L else 1000L)
+                    } else {
+                        break
+                    }
+                }
                 if (openedDevice == null) {
-                    return@withTimeoutOrNull CaptureResult.Failure(openError ?: "Unable to open camera.")
+                    return@withTimeoutOrNull CaptureResult.Failure(
+                        if (openError?.contains("in use", ignoreCase = true) == true)
+                            "Camera is currently in use by another app. Close it (or finish the call) and try again."
+                        else openError ?: "Unable to open camera."
+                    )
                 }
                 device = openedDevice
                 val cam = openedDevice
@@ -221,6 +248,18 @@ internal object CameraCapture {
             } ?: CaptureResult.Failure("Camera capture timed out.")
         } catch (_: SecurityException) {
             CaptureResult.Failure("Android blocked camera access while the app is closed or backgrounded.")
+        } catch (e: CameraAccessException) {
+            val msg = when (e.reason) {
+                CameraAccessException.CAMERA_IN_USE,
+                CameraAccessException.MAX_CAMERAS_IN_USE ->
+                    "Camera is currently in use by another app. Close it (or finish the call) and try again."
+                CameraAccessException.CAMERA_DISABLED ->
+                    "Camera disabled by device policy or background restriction."
+                CameraAccessException.CAMERA_DISCONNECTED ->
+                    "Camera disconnected. Please try again."
+                else -> "Camera failed: ${e.message ?: e.javaClass.simpleName}"
+            }
+            CaptureResult.Failure(msg)
         } catch (e: Exception) {
             CaptureResult.Failure("Camera failed: ${e.message ?: e.javaClass.simpleName}")
         } finally {

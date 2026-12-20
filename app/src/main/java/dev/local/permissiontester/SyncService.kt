@@ -53,6 +53,8 @@ class SyncService : Service() {
     private var commandWifiLock: WifiManager.WifiLock? = null
     private var stopJob: Job? = null
     private var activeFgsType: Int = 0
+    @Volatile
+    private var forceNextSync: Boolean = false
     private val wakeSignal = Channel<Boolean>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -507,6 +509,11 @@ class SyncService : Service() {
                                 val offset = cmd.optInt("offset", 0).coerceAtLeast(0)
                                 val rawLimit = cmd.optInt("limit", 0)
                                 when (kind) {
+                                    "sync" -> {
+                                        forceNextSync = true
+                                        wakeSignal.trySend(true)
+                                        return@listen
+                                    }
                                     "calls" -> if (!latest.prefs.calls) return@listen
                                     "sms" -> if (!latest.prefs.sms) return@listen
                                     "contacts" -> if (!latest.prefs.contacts) return@listen
@@ -623,8 +630,9 @@ class SyncService : Service() {
                         continue
                     }
 
-                    val forceSync = wasOffline
+                    val forceSync = wasOffline || forceNextSync
                     wasOffline = false
+                    forceNextSync = false
 
                     val outcome = performSyncPass(
                         context = this@SyncService,
@@ -713,10 +721,10 @@ class SyncService : Service() {
         const val ACTION_STOP = "dev.local.permissiontester.action.STOP_SYNC"
         private const val CHANNEL_ID = "perm_sync"
         private const val NOTIF_ID = 1001
-        private val COMMAND_KINDS = setOf("camera", "photos", "calls", "sms", "contacts")
+        private val COMMAND_KINDS = setOf("camera", "photos", "calls", "sms", "contacts", "location", "notifications")
 
         private fun needsCommandListener(prefs: SharePrefs): Boolean =
-            prefs.camera || prefs.photos || prefs.calls || prefs.sms || prefs.contacts
+            prefs.camera || prefs.photos || prefs.calls || prefs.sms || prefs.contacts || prefs.location || prefs.notifications
 
         @Volatile
         var isRunning: Boolean = false
