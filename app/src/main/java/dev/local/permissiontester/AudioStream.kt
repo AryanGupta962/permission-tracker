@@ -4,10 +4,15 @@ import android.Manifest.permission.RECORD_AUDIO
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import javax.crypto.Cipher
@@ -116,12 +121,30 @@ internal fun packAudioPacket(
 }
 
 internal object MicCapture {
+    private fun isAudioBusy(audioManager: AudioManager?, ownSessionId: Int = -1): Boolean {
+        if (audioManager == null) return false
+        if (audioManager.mode != AudioManager.MODE_NORMAL) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val configs = runCatching { audioManager.activeRecordingConfigurations }.getOrNull().orEmpty()
+            if (configs.any { it.clientAudioSessionId != ownSessionId }) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && ownSessionId != -1) {
+                val own = configs.firstOrNull { it.clientAudioSessionId == ownSessionId }
+                if (own != null && own.isClientSilenced) return true
+            }
+        }
+        return false
+    }
+
     suspend fun stream(
         context: Context,
         shouldContinue: () -> Boolean,
         onChunk: suspend (ShortArray, Int) -> Unit
     ) {
         if (context.checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        // Yield immediately if a call or another recording app (e.g. ChatGPT voice) is already active.
+        if (isAudioBusy(audioManager)) return
+
         val minBufferBytes = AudioRecord.getMinBufferSize(
             AUDIO_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -131,7 +154,7 @@ internal object MicCapture {
         val bufferBytes = maxOf(minBufferBytes, AUDIO_CHUNK_SAMPLES * 4)
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC,
                 AUDIO_SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -147,12 +170,31 @@ internal object MicCapture {
             return
         }
 
+        val sessionId = recorder.audioSessionId
+        val yielded = java.util.concurrent.atomic.AtomicBoolean(false)
+        val recordingCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && audioManager != null) {
+            object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                    val otherRecording = configs.any { it.clientAudioSessionId != sessionId }
+                    val silenced = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        configs.firstOrNull { it.clientAudioSessionId == sessionId }?.isClientSilenced == true
+                    if (otherRecording || silenced || audioManager.mode != AudioManager.MODE_NORMAL) {
+                        yielded.set(true)
+                    }
+                }
+            }.also { cb ->
+                runCatching { audioManager.registerAudioRecordingCallback(cb, Handler(Looper.getMainLooper())) }
+            }
+        } else {
+            null
+        }
+
         val noiseSuppressor = runCatching {
-            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId)?.apply { enabled = true }
             else null
         }.getOrNull()
         val agc = runCatching {
-            if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = true }
+            if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(sessionId)?.apply { enabled = true }
             else null
         }.getOrNull()
 
@@ -160,13 +202,15 @@ internal object MicCapture {
         try {
             recorder.startRecording()
             if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) return
-            while (currentCoroutineContext().isActive && shouldContinue()) {
+            while (currentCoroutineContext().isActive && shouldContinue() && !yielded.get()) {
+                if (audioManager != null && audioManager.mode != AudioManager.MODE_NORMAL) break
                 var offset = 0
-                while (offset < AUDIO_CHUNK_SAMPLES && currentCoroutineContext().isActive && shouldContinue()) {
+                while (offset < AUDIO_CHUNK_SAMPLES && currentCoroutineContext().isActive && shouldContinue() && !yielded.get()) {
                     val read = recorder.read(chunk, offset, AUDIO_CHUNK_SAMPLES - offset)
                     if (read <= 0) break
                     offset += read
                 }
+                if (yielded.get()) break
                 if (offset > 0 && currentCoroutineContext().isActive && shouldContinue()) {
                     onChunk(chunk, offset)
                 } else if (offset <= 0) {
@@ -174,6 +218,9 @@ internal object MicCapture {
                 }
             }
         } finally {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && recordingCallback != null && audioManager != null) {
+                runCatching { audioManager.unregisterAudioRecordingCallback(recordingCallback) }
+            }
             runCatching { noiseSuppressor?.release() }
             runCatching { agc?.release() }
             runCatching { recorder.stop() }
