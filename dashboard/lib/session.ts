@@ -122,6 +122,13 @@ export async function sendRtcCommand(room:Room,kind:'rtc_start'|'rtc_stop'){
   const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},room.aes,payload)
   await api('report',room.token,{event:'more',iv:encode(iv),data:encode(new Uint8Array(data))},room.proof)
 }
+export async function fetchFreshIceServers(room:Room):Promise<RTCIceServer[]>{
+  try{
+    const info=await api('session',room.token,{join:true})
+    if(Array.isArray(info?.iceServers)&&info.iceServers.length)return info.iceServers
+  }catch{}
+  return room.iceServers
+}
 
 export async function localDescription(pc:RTCPeerConnection,description:RTCSessionDescriptionInit){
   await pc.setLocalDescription(description)

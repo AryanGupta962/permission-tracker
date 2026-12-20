@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react'
-import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords,sendSyncRequest,sendRtcCommand} from '../lib/session'
+import {Room, Packet, localDescription,sendSignal,receiveSignal,sendCapture,sendMorePhotos,sendMoreRecords,sendSyncRequest,sendRtcCommand,fetchFreshIceServers} from '../lib/session'
 import {decrypt,decryptRecords,decryptAudio,decryptPhotoChunk,decode,privateItem} from '../lib/packet.mjs'
 import VirtualList from './VirtualList'
 
@@ -109,6 +109,7 @@ export default function RoomView({room,close}:Props){
   const [micApproved,setMicApproved]=useState(false)
   const [micListening,setMicListening]=useState(false)
   const [rtcLive,setRtcLive]=useState(false)
+  const [rtcStatus,setRtcStatus]=useState('')
   const rtcMicPc=useRef<RTCPeerConnection|null>(null)
   const rtcMicWanted=useRef(false)
   const remoteAudioRef=useRef<HTMLAudioElement|null>(null)
@@ -659,6 +660,7 @@ export default function RoomView({room,close}:Props){
   function stopRtcMic(notify=true){
     rtcMicWanted.current=false
     setRtcLive(false)
+    setRtcStatus('')
     if(remoteAudioRef.current)remoteAudioRef.current.srcObject=null
     if(rtcMicPc.current){
       try{rtcMicPc.current.close()}catch{}
@@ -669,16 +671,25 @@ export default function RoomView({room,close}:Props){
 
   async function acceptRtcMicOffer(sdp:string){
     if(!window.RTCPeerConnection||rtcMicPc.current||!rtcMicWanted.current)return
-    const peer=new RTCPeerConnection({iceServers:room.iceServers})
+    setRtcStatus('Connecting WebRTC (TURN/STUN)…')
+    const iceServers=await fetchFreshIceServers(room)
+    if(!rtcMicWanted.current||rtcMicPc.current)return
+    const hasTurn=iceServers.some(s=>{
+      const u=Array.isArray(s.urls)?s.urls:[s.urls]
+      return u.some(x=>typeof x==='string'&&/^turns?:/i.test(x))
+    })
+    const peer=new RTCPeerConnection({iceServers})
     rtcMicPc.current=peer
     peer.onconnectionstatechange=()=>{
       const st=peer.connectionState
       if(st==='connected'){
         setRtcLive(true)
+        setRtcStatus(hasTurn?'Connected via TURN/STUN (HD Opus)':'Connected direct P2P (STUN only)')
         setMicLastAt(Date.now())
       }else if(['failed','disconnected','closed'].includes(st)){
         if(rtcMicPc.current===peer){
           setRtcLive(false)
+          setRtcStatus(hasTurn?'WebRTC disconnected — using relay fallback':'WebRTC failed (no TURN) — using relay fallback')
           if(remoteAudioRef.current)remoteAudioRef.current.srcObject=null
           try{peer.close()}catch{}
           rtcMicPc.current=null
@@ -726,8 +737,9 @@ export default function RoomView({room,close}:Props){
     if(ctx.state==='suspended')await ctx.resume()
     nextPlayAt.current=ctx.currentTime+0.15
     setMicListening(true)
+    setRtcStatus('Requesting WebRTC stream from phone…')
     rtcMicWanted.current=true
-    sendRtcCommand(room,'rtc_start').catch(()=>{})
+    sendRtcCommand(room,'rtc_start').catch(()=>setRtcStatus('Failed to send WebRTC start request'))
   }
 
   async function triggerCapture(facing:'front'|'back'){
@@ -1016,8 +1028,8 @@ export default function RoomView({room,close}:Props){
           </div>
           <p className="meta">
             {rtcLive
-              ?'Direct end-to-end encrypted real-time Opus audio via WebRTC (low latency).'
-              :'End-to-end encrypted background voice. Click below to start real-time WebRTC live audio (auto fallback to relay).'}
+              ?`Direct end-to-end encrypted real-time Opus audio via WebRTC (${rtcStatus || 'low latency'}).`
+              :rtcStatus||'End-to-end encrypted background voice. Click below to start real-time WebRTC live audio (auto fallback to relay).'}
           </p>
           <div style={{height:8,background:'#222',borderRadius:4,overflow:'hidden',margin:'10px 0'}}>
             <div style={{width:`${rtcLive?65:micActive?micLevel:0}%`,height:'100%',background:'#22c55e',transition:'width 150ms ease'}}/>
